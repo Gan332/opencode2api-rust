@@ -9,7 +9,7 @@ use crate::config::Tier;
 use crate::protocol::Protocol;
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -157,12 +157,7 @@ impl CatalogState {
         Ok(())
     }
 
-    fn key_tier_order(
-        &self,
-        model: &str,
-        has_zen_keys: bool,
-        has_go_keys: bool,
-    ) -> Vec<Tier> {
+    fn key_tier_order(&self, model: &str, has_zen_keys: bool, has_go_keys: bool) -> Vec<Tier> {
         let catalog_pending = self.pending();
         let available = |tier: Tier| match tier {
             Tier::Zen => {
@@ -496,7 +491,17 @@ impl ModelCatalog {
         has_go_keys: bool,
         has_anonymous: bool,
     ) -> RouteDiagnostic {
-        let (configured, explicit, zen, go_model, zen_known, go_known, prefer, native_protocols, eligibility) = {
+        let (
+            configured,
+            explicit,
+            zen,
+            go_model,
+            zen_known,
+            go_known,
+            prefer,
+            native_protocols,
+            eligibility,
+        ) = {
             let state = self.state.read();
             (
                 state.protocols.get(model).copied(),

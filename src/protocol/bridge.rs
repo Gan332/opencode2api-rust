@@ -108,7 +108,11 @@ pub fn first_non_null(values: Vec<Value>) -> Value {
 }
 
 pub fn first_non_zero(values: &[i64]) -> i64 {
-    values.iter().copied().find(|value| *value != 0).unwrap_or(0)
+    values
+        .iter()
+        .copied()
+        .find(|value| *value != 0)
+        .unwrap_or(0)
 }
 
 /// One content block of the protocol-neutral bridge model.
@@ -266,9 +270,9 @@ pub fn reasoning_effort(value: &Value) -> Value {
                 )
             }
             _ => {
-                if let Some((effort, _)) = normalize_effort_value(
-                    object.get("type").cloned().unwrap_or(Value::Null),
-                ) {
+                if let Some((effort, _)) =
+                    normalize_effort_value(object.get("type").cloned().unwrap_or(Value::Null))
+                {
                     return effort;
                 }
                 return object.get("type").cloned().unwrap_or(Value::Null);
@@ -349,9 +353,9 @@ pub fn anthropic_thinking(value: &Value) -> (Value, Value) {
                 )),
             );
         }
-        if let Some((effort, stated)) = normalize_effort_value(
-            object.get("type").cloned().unwrap_or(Value::Null),
-        ) {
+        if let Some((effort, stated)) =
+            normalize_effort_value(object.get("type").cloned().unwrap_or(Value::Null))
+        {
             if !stated || effort.is_null() || effort == Value::String("none".into()) {
                 return (Value::Null, Value::Null);
             }
@@ -426,7 +430,12 @@ pub fn reasoning_budget(value: &Value) -> i64 {
     if explicit_effort(object).is_none() {
         return 0;
     }
-    numeric_value(object.get("reasoning_budget_tokens").unwrap_or(&Value::Null)).unwrap_or(0)
+    numeric_value(
+        object
+            .get("reasoning_budget_tokens")
+            .unwrap_or(&Value::Null),
+    )
+    .unwrap_or(0)
 }
 
 /// Attaches a budget to a reasoning value without dropping an existing effort.
@@ -448,7 +457,9 @@ pub fn with_reasoning_budget(value: Value, budget: i64) -> Value {
 
 pub fn numeric_value(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(number) => number.as_i64().or_else(|| number.as_f64().map(|n| n as i64)),
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|n| n as i64)),
         _ => None,
     }
 }
@@ -581,5 +592,7 @@ pub fn merge_usage(destination: &mut Usage, source: &Usage) {
     if source.reasoning != 0 {
         destination.reasoning = source.reasoning;
     }
-    destination.total = destination.total.max(destination.input + destination.output);
+    destination.total = destination
+        .total
+        .max(destination.input + destination.output);
 }

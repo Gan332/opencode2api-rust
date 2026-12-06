@@ -19,11 +19,9 @@ impl RuntimeController {
                 return Ok(current);
             }
             let client = crate::oauth::Client::new(None);
-            let refreshed = tokio::time::timeout(
-                Duration::from_secs(20),
-                client.refresh(&current.credential),
-            )
-            .await;
+            let refreshed =
+                tokio::time::timeout(Duration::from_secs(20), client.refresh(&current.credential))
+                    .await;
             match refreshed {
                 Ok(Ok(credential)) => {
                     let needs_login =
@@ -58,9 +56,7 @@ impl RuntimeController {
                     }
                     return Err(error);
                 }
-                Err(_) => {
-                    return Err(anyhow!("Console authorization could not be refreshed"))
-                }
+                Err(_) => return Err(anyhow!("Console authorization could not be refreshed")),
             }
         }
         Err(anyhow!(

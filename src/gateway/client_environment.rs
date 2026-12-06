@@ -10,7 +10,9 @@ use serde_json::Value;
 
 pub const MAX_VALUE_LENGTH: usize = 4096;
 
-pub fn copy_prompt_environment(source: Option<&PromptEnvironmentConfig>) -> PromptEnvironmentConfig {
+pub fn copy_prompt_environment(
+    source: Option<&PromptEnvironmentConfig>,
+) -> PromptEnvironmentConfig {
     match source {
         Some(value) => value.clone(),
         None => PromptEnvironmentConfig::default(),
@@ -25,9 +27,9 @@ pub fn decode_client_environment(raw: &Value) -> Result<PromptEnvironmentConfig>
     for (name, value) in object {
         match name.as_str() {
             "working_directory" | "workspace_root" | "platform" => {
-                let text = value.as_str().ok_or_else(|| {
-                    anyhow!("client_environment.{name} must be a string")
-                })?;
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("client_environment.{name} must be a string"))?;
                 match name.as_str() {
                     "working_directory" => environment.working_directory = text.to_string(),
                     "workspace_root" => environment.workspace_root = text.to_string(),
@@ -35,9 +37,9 @@ pub fn decode_client_environment(raw: &Value) -> Result<PromptEnvironmentConfig>
                 }
             }
             "is_git_repo" => {
-                let value = value.as_bool().ok_or_else(|| {
-                    anyhow!("client_environment.is_git_repo must be a boolean")
-                })?;
+                let value = value
+                    .as_bool()
+                    .ok_or_else(|| anyhow!("client_environment.is_git_repo must be a boolean"))?;
                 environment.is_git_repo = Some(value);
             }
             _ => return Err(anyhow!("client_environment contains an unsupported field")),
@@ -70,9 +72,11 @@ pub fn normalize_client_environment(environment: &mut PromptEnvironmentConfig) -
             ));
         }
     }
-    environment
-        .normalize()
-        .map_err(|error| anyhow!(error.to_string().replace("upstream.prompt_environment.", "client_environment.")))
+    environment.normalize().map_err(|error| {
+        anyhow!(error
+            .to_string()
+            .replace("upstream.prompt_environment.", "client_environment."))
+    })
 }
 
 pub fn extract_client_environment(
@@ -92,7 +96,10 @@ pub fn extract_client_environment(
     Ok((copy_prompt_environment(fallback), false))
 }
 
-pub fn native_client_environment(payload: &JMap, protocol: Protocol) -> (PromptEnvironmentConfig, bool) {
+pub fn native_client_environment(
+    payload: &JMap,
+    protocol: Protocol,
+) -> (PromptEnvironmentConfig, bool) {
     let mut environment = PromptEnvironmentConfig::default();
     let mut found = false;
     let mut valid = true;
@@ -112,14 +119,20 @@ pub fn native_client_environment(payload: &JMap, protocol: Protocol) -> (PromptE
             }
             if let Some(input) = payload.get("input") {
                 if let Some(text) = input.as_str() {
-                    apply_user(&Value::String(text.to_string()), &mut latest, &mut updated, &mut valid);
+                    apply_user(
+                        &Value::String(text.to_string()),
+                        &mut latest,
+                        &mut updated,
+                        &mut valid,
+                    );
                 }
             }
             "input"
         }
         Protocol::SystemOne => return (environment, false),
     };
-    if let Some(items) = jsonutil::slice_at(payload, &[field]) {
+    let items = jsonutil::slice_at(payload, &[field]);
+    if !items.is_empty() {
         for raw in items {
             let Some(message) = raw.as_object() else {
                 continue;
@@ -225,19 +238,20 @@ fn parse_environment_blocks(text: &str) -> (PromptEnvironmentConfig, bool, bool)
     let mut fence: Option<(char, usize)> = None;
     for raw in text.lines() {
         let line = raw.trim();
-        if !inside {
-            if line.len() >= 3 && (line.starts_with('`') || line.starts_with('~')) {
-                let first = line.chars().next().unwrap_or('`');
-                let length = line.chars().take_while(|character| *character == first).count();
-                if fence.is_none() && length >= 3 {
-                    fence = Some((first, length));
+        if !inside && line.len() >= 3 && (line.starts_with('`') || line.starts_with('~')) {
+            let first = line.chars().next().unwrap_or('`');
+            let length = line
+                .chars()
+                .take_while(|character| *character == first)
+                .count();
+            if fence.is_none() && length >= 3 {
+                fence = Some((first, length));
+                continue;
+            }
+            if let Some((character, opening)) = fence {
+                if first == character && length >= opening && line[length..].trim().is_empty() {
+                    fence = None;
                     continue;
-                }
-                if let Some((character, opening)) = fence {
-                    if first == character && length >= opening && line[length..].trim().is_empty() {
-                        fence = None;
-                        continue;
-                    }
                 }
             }
         }
@@ -282,9 +296,8 @@ fn parse_environment_blocks(text: &str) -> (PromptEnvironmentConfig, bool, bool)
     (environment, found, valid && !inside)
 }
 
-static ENVIRONMENT_CONTEXT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?s)<environment_context>\s*(.*)\s*</environment_context>").unwrap()
-});
+static ENVIRONMENT_CONTEXT: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?s)<environment_context>\s*(.*)\s*</environment_context>").unwrap());
 static FIELD_TAG: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"<([A-Za-z_][A-Za-z0-9_]*)>([^<]*)</([A-Za-z_][A-Za-z0-9_]*)>").unwrap()
 });
@@ -298,12 +311,24 @@ fn parse_codex_environment(text: &str) -> (PromptEnvironmentConfig, bool, bool) 
     let Some(captures) = ENVIRONMENT_CONTEXT.captures(text) else {
         return (environment, true, false);
     };
-    let inner = captures.get(1).map(|value| value.as_str()).unwrap_or_default();
+    let inner = captures
+        .get(1)
+        .map(|value| value.as_str())
+        .unwrap_or_default();
     let mut consumed = String::new();
     for capture in FIELD_TAG.captures_iter(inner) {
-        let tag = capture.get(1).map(|value| value.as_str()).unwrap_or_default();
-        let close = capture.get(3).map(|value| value.as_str()).unwrap_or_default();
-        let value = capture.get(2).map(|value| value.as_str()).unwrap_or_default();
+        let tag = capture
+            .get(1)
+            .map(|value| value.as_str())
+            .unwrap_or_default();
+        let close = capture
+            .get(3)
+            .map(|value| value.as_str())
+            .unwrap_or_default();
+        let value = capture
+            .get(2)
+            .map(|value| value.as_str())
+            .unwrap_or_default();
         if tag != close {
             return (environment, true, false);
         }
@@ -314,7 +339,12 @@ fn parse_codex_environment(text: &str) -> (PromptEnvironmentConfig, bool, bool) 
         } else {
             return (environment, true, false);
         };
-        consumed.push_str(capture.get(0).map(|value| value.as_str()).unwrap_or_default());
+        consumed.push_str(
+            capture
+                .get(0)
+                .map(|value| value.as_str())
+                .unwrap_or_default(),
+        );
         if !add_native_value(&mut environment, field, value) {
             return (environment, true, false);
         }
@@ -379,7 +409,11 @@ fn merge_client_environment(
         return false;
     }
     if let Some(git_repo) = candidate.is_git_repo {
-        if environment.is_git_repo.map(|existing| existing != git_repo).unwrap_or(false) {
+        if environment
+            .is_git_repo
+            .map(|existing| existing != git_repo)
+            .unwrap_or(false)
+        {
             return false;
         }
         environment.is_git_repo = Some(git_repo);

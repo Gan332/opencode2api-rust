@@ -2,10 +2,9 @@
 
 use crate::jsonutil::{self, JMap};
 use crate::protocol::bridge::{
-    anthropic_thinking, as_slice, bool_of, budget_for_effort, effort_for_thinking_budget,
-    first_non_null, int_at, map_at, merge_usage, obj, reasoning_budget, reasoning_disabled,
-    reasoning_effort, slice_at, string_at, string_of, with_reasoning_budget, BridgeBlock,
-    BridgeMessage, BridgeRequest, BridgeTool, BridgeToolChoice, ToolResult, TOOL_REASONING_PLACEHOLDER,
+    anthropic_thinking, as_slice, budget_for_effort, first_non_null, reasoning_budget,
+    reasoning_disabled, reasoning_effort, string_at, string_of, with_reasoning_budget, BridgeBlock,
+    BridgeMessage, BridgeRequest, BridgeTool, ToolResult, TOOL_REASONING_PLACEHOLDER,
 };
 use crate::protocol::content::{
     append_bridge_block, bridge_arguments_json, bridge_blocks_text, chat_response_format,
@@ -16,9 +15,10 @@ use crate::protocol::content::{
     encode_chat_tool_choice, encode_responses_reasoning_input, encode_responses_tool_choice,
     responses_text_format,
 };
-use crate::protocol::{Protocol, Usage};
+use crate::protocol::Protocol;
 use anyhow::{bail, Result};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub const MIN_RESPONSES_MAX_OUTPUT_TOKENS: i64 = 16;
 
@@ -32,7 +32,10 @@ pub fn prepare_request(
     let mut output = convert_request(from, to, input)?;
     if to == Protocol::Responses {
         let floored = floor_responses_max_tokens(
-            output.get("max_output_tokens").cloned().unwrap_or(Value::Null),
+            output
+                .get("max_output_tokens")
+                .cloned()
+                .unwrap_or(Value::Null),
         );
         jsonutil::put(&mut output, "max_output_tokens", floored);
     }
@@ -66,12 +69,18 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
     match protocol {
         Protocol::Chat => {
             request.max_tokens = first_non_null(vec![
-                input.get("max_completion_tokens").cloned().unwrap_or(Value::Null),
+                input
+                    .get("max_completion_tokens")
+                    .cloned()
+                    .unwrap_or(Value::Null),
                 input.get("max_tokens").cloned().unwrap_or(Value::Null),
             ]);
             request.stop = input.get("stop").cloned().unwrap_or(Value::Null);
             request.reasoning = first_non_null(vec![
-                input.get("reasoning_effort").cloned().unwrap_or(Value::Null),
+                input
+                    .get("reasoning_effort")
+                    .cloned()
+                    .unwrap_or(Value::Null),
                 input.get("reasoning").cloned().unwrap_or(Value::Null),
             ]);
             if reasoning_disabled(input.get("thinking").unwrap_or(&Value::Null)) {
@@ -82,10 +91,9 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                     bail!("messages[{i}] must be an object");
                 };
                 let role = jsonutil::get_str(message, "role");
-                let mut blocks = decode_openai_blocks_checked(
-                    message.get("content").unwrap_or(&Value::Null),
-                )
-                .map_err(|error| anyhow::anyhow!("messages[{i}]: {error}"))?;
+                let mut blocks =
+                    decode_openai_blocks_checked(message.get("content").unwrap_or(&Value::Null))
+                        .map_err(|error| anyhow::anyhow!("messages[{i}]: {error}"))?;
                 if role == "assistant" {
                     let reasoning = decode_chat_reasoning(raw);
                     let mut combined = reasoning;
@@ -93,14 +101,22 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                     blocks = combined;
                     let budget = jsonutil::get_int(message, "reasoning_budget_tokens");
                     if budget > 0 {
-                        request.reasoning = with_reasoning_budget(request.reasoning.clone(), budget);
+                        request.reasoning =
+                            with_reasoning_budget(request.reasoning.clone(), budget);
                     }
                 }
-                for (j, raw_call) in jsonutil::slice_at(message, &["tool_calls"]).iter().enumerate() {
+                for (j, raw_call) in jsonutil::slice_at(message, &["tool_calls"])
+                    .iter()
+                    .enumerate()
+                {
                     let Some(call) = raw_call.as_object() else {
                         bail!("messages[{i}].tool_calls[{j}] must be an object");
                     };
-                    let function = call.get("function").and_then(Value::as_object).cloned().unwrap_or_default();
+                    let function = call
+                        .get("function")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
                     blocks.push(BridgeBlock {
                         kind: "tool_call".into(),
                         id: jsonutil::get_str(call, "id"),
@@ -142,35 +158,68 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                 if jsonutil::get_str(tool, "type") != "function" {
                     bail!("tools[{i}] must be a function tool");
                 }
-                let function = tool.get("function").and_then(Value::as_object).cloned().unwrap_or_default();
+                let function = tool
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
                 request.tools.push(BridgeTool {
-                    name: function.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    name: function
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     description: function
                         .get("description")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
                     schema: function.get("parameters").cloned().unwrap_or(Value::Null),
-                    strict: function.get("strict").and_then(Value::as_bool).unwrap_or(false),
+                    strict: function
+                        .get("strict")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 });
             }
-            request.tool_choice = decode_chat_tool_choice(input.get("tool_choice").unwrap_or(&Value::Null));
+            request.tool_choice =
+                decode_chat_tool_choice(input.get("tool_choice").unwrap_or(&Value::Null));
             request.response_format = input.get("response_format").cloned().unwrap_or(Value::Null);
-            request.parallel_tool_calls = input.get("parallel_tool_calls").cloned().unwrap_or(Value::Null);
-            request.frequency_penalty = input.get("frequency_penalty").cloned().unwrap_or(Value::Null);
-            request.presence_penalty = input.get("presence_penalty").cloned().unwrap_or(Value::Null);
+            request.parallel_tool_calls = input
+                .get("parallel_tool_calls")
+                .cloned()
+                .unwrap_or(Value::Null);
+            request.frequency_penalty = input
+                .get("frequency_penalty")
+                .cloned()
+                .unwrap_or(Value::Null);
+            request.presence_penalty = input
+                .get("presence_penalty")
+                .cloned()
+                .unwrap_or(Value::Null);
             request.seed = input.get("seed").cloned().unwrap_or(Value::Null);
-            request.prompt_cache_key = input.get("prompt_cache_key").cloned().unwrap_or(Value::Null);
-            request.safety_identifier = input.get("safety_identifier").cloned().unwrap_or(Value::Null);
+            request.prompt_cache_key = input
+                .get("prompt_cache_key")
+                .cloned()
+                .unwrap_or(Value::Null);
+            request.safety_identifier = input
+                .get("safety_identifier")
+                .cloned()
+                .unwrap_or(Value::Null);
             request.service_tier = input.get("service_tier").cloned().unwrap_or(Value::Null);
             request.store = input.get("store").cloned().unwrap_or(Value::Null);
         }
         Protocol::Responses => {
-            request.max_tokens = input.get("max_output_tokens").cloned().unwrap_or(Value::Null);
+            request.max_tokens = input
+                .get("max_output_tokens")
+                .cloned()
+                .unwrap_or(Value::Null);
             request.stop = input.get("stop").cloned().unwrap_or(Value::Null);
             request.reasoning = first_non_null(vec![
                 input.get("reasoning").cloned().unwrap_or(Value::Null),
-                input.get("reasoning_effort").cloned().unwrap_or(Value::Null),
+                input
+                    .get("reasoning_effort")
+                    .cloned()
+                    .unwrap_or(Value::Null),
             ]);
             request.system.extend(
                 decode_openai_blocks_checked(input.get("instructions").unwrap_or(&Value::Null))
@@ -190,7 +239,11 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                         match string_of(&item, "type").as_str() {
                             "reasoning" => {
                                 for block in decode_responses_reasoning(&item) {
-                                    append_bridge_block(&mut request.messages, "assistant", vec![block]);
+                                    append_bridge_block(
+                                        &mut request.messages,
+                                        "assistant",
+                                        vec![block],
+                                    );
                                 }
                             }
                             "function_call" => append_bridge_block(
@@ -214,7 +267,10 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                                     kind: "tool_result".into(),
                                     call_id: string_of(&item, "call_id"),
                                     result: ToolResult::Raw(
-                                        item.as_object().and_then(|map| map.get("output")).cloned().unwrap_or(Value::Null),
+                                        item.as_object()
+                                            .and_then(|map| map.get("output"))
+                                            .cloned()
+                                            .unwrap_or(Value::Null),
                                     ),
                                     ..Default::default()
                                 }],
@@ -230,7 +286,9 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                                     ]),
                                     name: string_of(&item, "name"),
                                     arguments_json: custom_tool_call_arguments(
-                                        item.as_object().and_then(|map| map.get("input")).unwrap_or(&Value::Null),
+                                        item.as_object()
+                                            .and_then(|map| map.get("input"))
+                                            .unwrap_or(&Value::Null),
                                     ),
                                     ..Default::default()
                                 }],
@@ -242,7 +300,10 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                                     kind: "tool_result".into(),
                                     call_id: string_of(&item, "call_id"),
                                     result: ToolResult::Raw(
-                                        item.as_object().and_then(|map| map.get("output")).cloned().unwrap_or(Value::Null),
+                                        item.as_object()
+                                            .and_then(|map| map.get("output"))
+                                            .cloned()
+                                            .unwrap_or(Value::Null),
                                     ),
                                     ..Default::default()
                                 }],
@@ -250,7 +311,9 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                             "message" | "" => {
                                 let role = string_of(&item, "role");
                                 let blocks = decode_openai_blocks_checked(
-                                    item.as_object().and_then(|map| map.get("content")).unwrap_or(&Value::Null),
+                                    item.as_object()
+                                        .and_then(|map| map.get("content"))
+                                        .unwrap_or(&Value::Null),
                                 )
                                 .map_err(|error| anyhow::anyhow!("input[{i}]: {error}"))?;
                                 if role == "system" {
@@ -263,7 +326,9 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                                     request.messages.push(BridgeMessage { role, blocks });
                                 }
                             }
-                            other => bail!("input[{i}] has unsupported Responses item type {other:?}"),
+                            other => {
+                                bail!("input[{i}] has unsupported Responses item type {other:?}")
+                            }
                         }
                     }
                 }
@@ -293,16 +358,26 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                     _ => continue,
                 }
             }
-            request.tool_choice = decode_responses_tool_choice(input.get("tool_choice").unwrap_or(&Value::Null));
+            request.tool_choice =
+                decode_responses_tool_choice(input.get("tool_choice").unwrap_or(&Value::Null));
             request.response_format = input
                 .get("text")
                 .and_then(Value::as_object)
                 .and_then(|text| text.get("format"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            request.parallel_tool_calls = input.get("parallel_tool_calls").cloned().unwrap_or(Value::Null);
-            request.prompt_cache_key = input.get("prompt_cache_key").cloned().unwrap_or(Value::Null);
-            request.safety_identifier = input.get("safety_identifier").cloned().unwrap_or(Value::Null);
+            request.parallel_tool_calls = input
+                .get("parallel_tool_calls")
+                .cloned()
+                .unwrap_or(Value::Null);
+            request.prompt_cache_key = input
+                .get("prompt_cache_key")
+                .cloned()
+                .unwrap_or(Value::Null);
+            request.safety_identifier = input
+                .get("safety_identifier")
+                .cloned()
+                .unwrap_or(Value::Null);
             request.service_tier = input.get("service_tier").cloned().unwrap_or(Value::Null);
             request.store = input.get("store").cloned().unwrap_or(Value::Null);
         }
@@ -310,8 +385,9 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
             request.max_tokens = input.get("max_tokens").cloned().unwrap_or(Value::Null);
             request.stop = input.get("stop_sequences").cloned().unwrap_or(Value::Null);
             request.reasoning = anthropic_reasoning(&value);
-            request.system = decode_anthropic_blocks_checked(input.get("system").unwrap_or(&Value::Null))
-                .map_err(|error| anyhow::anyhow!("system: {error}"))?;
+            request.system =
+                decode_anthropic_blocks_checked(input.get("system").unwrap_or(&Value::Null))
+                    .map_err(|error| anyhow::anyhow!("system: {error}"))?;
             for (i, raw) in jsonutil::slice_at(input, &["messages"]).iter().enumerate() {
                 let Some(message) = raw.as_object() else {
                     bail!("messages[{i}] must be an object");
@@ -319,23 +395,28 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                 let role = jsonutil::get_str(message, "role");
                 if role == "system" {
                     request.system.extend(
-                        decode_anthropic_blocks_checked(message.get("content").unwrap_or(&Value::Null))
-                            .map_err(|error| anyhow::anyhow!("messages[{i}]: {error}"))?,
+                        decode_anthropic_blocks_checked(
+                            message.get("content").unwrap_or(&Value::Null),
+                        )
+                        .map_err(|error| anyhow::anyhow!("messages[{i}]: {error}"))?,
                     );
                     continue;
                 }
                 if role == "developer" {
                     request.developer.extend(
-                        decode_anthropic_blocks_checked(message.get("content").unwrap_or(&Value::Null))
-                            .map_err(|error| anyhow::anyhow!("messages[{i}]: {error}"))?,
+                        decode_anthropic_blocks_checked(
+                            message.get("content").unwrap_or(&Value::Null),
+                        )
+                        .map_err(|error| anyhow::anyhow!("messages[{i}]: {error}"))?,
                     );
                     continue;
                 }
                 if role != "user" && role != "assistant" {
                     bail!("messages[{i}] has unsupported role {role:?}");
                 }
-                let blocks = decode_anthropic_blocks_checked(message.get("content").unwrap_or(&Value::Null))
-                    .map_err(|error| anyhow::anyhow!("messages[{i}]: {error}"))?;
+                let blocks =
+                    decode_anthropic_blocks_checked(message.get("content").unwrap_or(&Value::Null))
+                        .map_err(|error| anyhow::anyhow!("messages[{i}]: {error}"))?;
                 request.messages.push(BridgeMessage { role, blocks });
             }
             for (i, raw) in jsonutil::slice_at(input, &["tools"]).iter().enumerate() {
@@ -349,7 +430,8 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                     strict: false,
                 });
             }
-            request.tool_choice = decode_anthropic_tool_choice(input.get("tool_choice").unwrap_or(&Value::Null));
+            request.tool_choice =
+                decode_anthropic_tool_choice(input.get("tool_choice").unwrap_or(&Value::Null));
         }
         Protocol::SystemOne => bail!("systemone requests cannot be bridged"),
     }
@@ -380,11 +462,12 @@ fn anthropic_reasoning(input: &Value) -> Value {
         string_at(input, &["output_config", "effort"]).into(),
         input.get("effort").cloned().unwrap_or(Value::Null),
     ]);
-    let stated = match stated {
-        Value::String(text) => Value::String(text),
-        other => other,
-    };
-    if !stated.is_null() && stated.as_str().map(|text| !text.trim().is_empty()).unwrap_or(false) {
+    if !stated.is_null()
+        && stated
+            .as_str()
+            .map(|text| !text.trim().is_empty())
+            .unwrap_or(false)
+    {
         if reasoning_disabled(&stated) {
             return Value::String("none".into());
         }
@@ -457,13 +540,37 @@ fn encode_chat_request(request: &BridgeRequest) -> Result<JMap> {
             },
         );
     }
-    jsonutil::put(&mut output, "response_format", chat_response_format(&request.response_format));
-    jsonutil::put(&mut output, "parallel_tool_calls", request.parallel_tool_calls.clone());
-    jsonutil::put(&mut output, "frequency_penalty", request.frequency_penalty.clone());
-    jsonutil::put(&mut output, "presence_penalty", request.presence_penalty.clone());
+    jsonutil::put(
+        &mut output,
+        "response_format",
+        chat_response_format(&request.response_format),
+    );
+    jsonutil::put(
+        &mut output,
+        "parallel_tool_calls",
+        request.parallel_tool_calls.clone(),
+    );
+    jsonutil::put(
+        &mut output,
+        "frequency_penalty",
+        request.frequency_penalty.clone(),
+    );
+    jsonutil::put(
+        &mut output,
+        "presence_penalty",
+        request.presence_penalty.clone(),
+    );
     jsonutil::put(&mut output, "seed", request.seed.clone());
-    jsonutil::put(&mut output, "prompt_cache_key", request.prompt_cache_key.clone());
-    jsonutil::put(&mut output, "safety_identifier", request.safety_identifier.clone());
+    jsonutil::put(
+        &mut output,
+        "prompt_cache_key",
+        request.prompt_cache_key.clone(),
+    );
+    jsonutil::put(
+        &mut output,
+        "safety_identifier",
+        request.safety_identifier.clone(),
+    );
     jsonutil::put(&mut output, "service_tier", request.service_tier.clone());
     jsonutil::put(&mut output, "store", request.store.clone());
     if request.stream {
@@ -477,13 +584,15 @@ fn encode_chat_request(request: &BridgeRequest) -> Result<JMap> {
     if !request.system.is_empty() {
         messages.push(jsonutil::parse_json_or_string(&format!(
             "{{\"role\":\"system\",\"content\":{}}}",
-            serde_json::to_string(&encode_chat_blocks(&request.system)).unwrap_or_else(|_| "\"\"".into())
+            serde_json::to_string(&encode_chat_blocks(&request.system))
+                .unwrap_or_else(|_| "\"\"".into())
         )));
     }
     if !request.developer.is_empty() {
         messages.push(jsonutil::parse_json_or_string(&format!(
             "{{\"role\":\"developer\",\"content\":{}}}",
-            serde_json::to_string(&encode_chat_blocks(&request.developer)).unwrap_or_else(|_| "\"\"".into())
+            serde_json::to_string(&encode_chat_blocks(&request.developer))
+                .unwrap_or_else(|_| "\"\"".into())
         )));
     }
 
@@ -575,7 +684,8 @@ fn encode_chat_request(request: &BridgeRequest) -> Result<JMap> {
             } else {
                 messages.push(jsonutil::parse_json_or_string(&format!(
                     "{{\"role\":\"user\",\"content\":{}}}",
-                    serde_json::to_string(&encode_chat_blocks(&content)).unwrap_or_else(|_| "\"\"".into())
+                    serde_json::to_string(&encode_chat_blocks(&content))
+                        .unwrap_or_else(|_| "\"\"".into())
                 )));
             }
         }
@@ -587,7 +697,8 @@ fn encode_chat_request(request: &BridgeRequest) -> Result<JMap> {
                 if !images.is_empty() {
                     attachments.push(jsonutil::parse_json_or_string(&format!(
                         "{{\"role\":\"user\",\"content\":{}}}",
-                        serde_json::to_string(&encode_chat_blocks(&images)).unwrap_or_else(|_| "\"\"".into())
+                        serde_json::to_string(&encode_chat_blocks(&images))
+                            .unwrap_or_else(|_| "\"\"".into())
                     )));
                 }
                 messages.push(jsonutil::parse_json_or_string(&format!(
@@ -601,7 +712,8 @@ fn encode_chat_request(request: &BridgeRequest) -> Result<JMap> {
                 if !blocks.is_empty() {
                     messages.push(jsonutil::parse_json_or_string(&format!(
                         "{{\"role\":\"user\",\"content\":{}}}",
-                        serde_json::to_string(&encode_chat_blocks(&blocks)).unwrap_or_else(|_| "\"\"".into())
+                        serde_json::to_string(&encode_chat_blocks(&blocks))
+                            .unwrap_or_else(|_| "\"\"".into())
                     )));
                 }
             }
@@ -619,7 +731,8 @@ fn encode_chat_request(request: &BridgeRequest) -> Result<JMap> {
         if !blocks.is_empty() {
             messages.push(jsonutil::parse_json_or_string(&format!(
                 "{{\"role\":\"user\",\"content\":{}}}",
-                serde_json::to_string(&encode_chat_blocks(&blocks)).unwrap_or_else(|_| "\"\"".into())
+                serde_json::to_string(&encode_chat_blocks(&blocks))
+                    .unwrap_or_else(|_| "\"\"".into())
             )));
         }
     }
@@ -642,8 +755,14 @@ fn encode_chat_request(request: &BridgeRequest) -> Result<JMap> {
         for tool in &request.tools {
             let mut function = JMap::new();
             function.insert("name".into(), Value::String(tool.name.clone()));
-            function.insert("description".into(), Value::String(tool.description.clone()));
-            function.insert("parameters".into(), crate::protocol::bridge::schema_or_default(&tool.schema));
+            function.insert(
+                "description".into(),
+                Value::String(tool.description.clone()),
+            );
+            function.insert(
+                "parameters".into(),
+                crate::protocol::bridge::schema_or_default(&tool.schema),
+            );
             if tool.strict {
                 function.insert("strict".into(), Value::Bool(true));
             }
@@ -724,9 +843,21 @@ fn encode_responses_request(request: &BridgeRequest) -> JMap {
             )),
         );
     }
-    jsonutil::put(&mut output, "parallel_tool_calls", request.parallel_tool_calls.clone());
-    jsonutil::put(&mut output, "prompt_cache_key", request.prompt_cache_key.clone());
-    jsonutil::put(&mut output, "safety_identifier", request.safety_identifier.clone());
+    jsonutil::put(
+        &mut output,
+        "parallel_tool_calls",
+        request.parallel_tool_calls.clone(),
+    );
+    jsonutil::put(
+        &mut output,
+        "prompt_cache_key",
+        request.prompt_cache_key.clone(),
+    );
+    jsonutil::put(
+        &mut output,
+        "safety_identifier",
+        request.safety_identifier.clone(),
+    );
     jsonutil::put(&mut output, "service_tier", request.service_tier.clone());
     jsonutil::put(&mut output, "store", request.store.clone());
 
@@ -739,7 +870,11 @@ fn encode_responses_request(request: &BridgeRequest) -> JMap {
     }
     for message in &request.messages {
         let mut content: Vec<Value> = Vec::new();
-        let role = if message.role == "assistant" { "assistant" } else { "user" };
+        let role = if message.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
         for block in &message.blocks {
             match block.kind.as_str() {
                 "reasoning" => {
@@ -747,7 +882,8 @@ fn encode_responses_request(request: &BridgeRequest) -> JMap {
                         items.push(jsonutil::parse_json_or_string(&format!(
                             "{{\"type\":\"message\",\"role\":{},\"content\":{}}}",
                             serde_json::to_string(role).unwrap_or_else(|_| "\"user\"".into()),
-                            serde_json::to_string(&Value::Array(std::mem::take(&mut content))).unwrap_or_else(|_| "[]".into())
+                            serde_json::to_string(&Value::Array(std::mem::take(&mut content)))
+                                .unwrap_or_else(|_| "[]".into())
                         )));
                     }
                     if let Some(item) = encode_responses_reasoning_input(block) {
@@ -755,7 +891,11 @@ fn encode_responses_request(request: &BridgeRequest) -> JMap {
                     }
                 }
                 "text" => {
-                    let kind = if role == "assistant" { "output_text" } else { "input_text" };
+                    let kind = if role == "assistant" {
+                        "output_text"
+                    } else {
+                        "input_text"
+                    };
                     content.push(jsonutil::parse_json_or_string(&format!(
                         "{{\"type\":{},\"text\":{}}}",
                         serde_json::to_string(kind).unwrap_or_else(|_| "\"input_text\"".into()),
@@ -785,7 +925,8 @@ fn encode_responses_request(request: &BridgeRequest) -> JMap {
                         items.push(jsonutil::parse_json_or_string(&format!(
                             "{{\"type\":\"message\",\"role\":{},\"content\":{}}}",
                             serde_json::to_string(role).unwrap_or_else(|_| "\"user\"".into()),
-                            serde_json::to_string(&Value::Array(std::mem::take(&mut content))).unwrap_or_else(|_| "[]".into())
+                            serde_json::to_string(&Value::Array(std::mem::take(&mut content)))
+                                .unwrap_or_else(|_| "[]".into())
                         )));
                     }
                     items.push(jsonutil::parse_json_or_string(&format!(
@@ -800,13 +941,15 @@ fn encode_responses_request(request: &BridgeRequest) -> JMap {
                         items.push(jsonutil::parse_json_or_string(&format!(
                             "{{\"type\":\"message\",\"role\":{},\"content\":{}}}",
                             serde_json::to_string(role).unwrap_or_else(|_| "\"user\"".into()),
-                            serde_json::to_string(&Value::Array(std::mem::take(&mut content))).unwrap_or_else(|_| "[]".into())
+                            serde_json::to_string(&Value::Array(std::mem::take(&mut content)))
+                                .unwrap_or_else(|_| "[]".into())
                         )));
                     }
                     items.push(jsonutil::parse_json_or_string(&format!(
                         "{{\"type\":\"function_call_output\",\"call_id\":{},\"output\":{}}}",
                         serde_json::to_string(&block.call_id).unwrap_or_else(|_| "\"\"".into()),
-                        serde_json::to_string(&responses_tool_content(&block.result)).unwrap_or_else(|_| "\"\"".into())
+                        serde_json::to_string(&responses_tool_content(&block.result))
+                            .unwrap_or_else(|_| "\"\"".into())
                     )));
                 }
                 _ => {}
@@ -900,9 +1043,18 @@ fn encode_anthropic_request(request: &BridgeRequest) -> JMap {
         if content.is_empty() {
             continue;
         }
-        let role = if message.role == "assistant" { "assistant" } else { "user" };
+        let role = if message.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
         if let Some(last) = messages.last_mut() {
-            if last.as_object().and_then(|map| map.get("role")).and_then(Value::as_str) == Some(role) {
+            if last
+                .as_object()
+                .and_then(|map| map.get("role"))
+                .and_then(Value::as_str)
+                == Some(role)
+            {
                 if let Some(object) = last.as_object_mut() {
                     let existing = object
                         .get("content")
@@ -930,7 +1082,8 @@ fn encode_anthropic_request(request: &BridgeRequest) -> JMap {
                 "{{\"name\":{},\"description\":{},\"input_schema\":{}}}",
                 serde_json::to_string(&tool.name).unwrap_or_else(|_| "\"\"".into()),
                 serde_json::to_string(&tool.description).unwrap_or_else(|_| "\"\"".into()),
-                serde_json::to_string(&crate::protocol::bridge::schema_or_default(&tool.schema)).unwrap_or_else(|_| "null".into())
+                serde_json::to_string(&crate::protocol::bridge::schema_or_default(&tool.schema))
+                    .unwrap_or_else(|_| "null".into())
             )));
         }
         output.insert("tools".into(), Value::Array(tools));
@@ -972,24 +1125,39 @@ pub fn decode_tool_images(from: Protocol, value: &Value) -> Result<ToolResult> {
         };
         match string_of(raw, "type").as_str() {
             kind if kind == text_type => {
-                if raw.as_object().and_then(|map| map.get("text")).and_then(Value::as_str).is_none() {
+                if raw
+                    .as_object()
+                    .and_then(|map| map.get("text"))
+                    .and_then(Value::as_str)
+                    .is_none()
+                {
                     bail!("content[{index}] requires text");
                 }
             }
             kind if kind == image_type => {
                 if from == Protocol::Anthropic {
-                    let source = raw.as_object().and_then(|map| map.get("source")).cloned().unwrap_or(Value::Null);
+                    let source = raw
+                        .as_object()
+                        .and_then(|map| map.get("source"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     let valid = match string_of(&source, "type").as_str() {
                         "url" => {
                             !string_of(&source, "url").is_empty()
                                 && source.as_object().and_then(|map| map.get("data")).is_none()
-                                && source.as_object().and_then(|map| map.get("file_id")).is_none()
+                                && source
+                                    .as_object()
+                                    .and_then(|map| map.get("file_id"))
+                                    .is_none()
                         }
                         "base64" => {
                             !string_of(&source, "data").is_empty()
                                 && string_of(&source, "media_type").starts_with("image/")
                                 && source.as_object().and_then(|map| map.get("url")).is_none()
-                                && source.as_object().and_then(|map| map.get("file_id")).is_none()
+                                && source
+                                    .as_object()
+                                    .and_then(|map| map.get("file_id"))
+                                    .is_none()
                         }
                         _ => false,
                     };
@@ -1013,7 +1181,8 @@ pub fn decode_tool_images(from: Protocol, value: &Value) -> Result<ToolResult> {
         if block.kind != "image" || !block.url.starts_with("data:") {
             continue;
         }
-        let Some((header, data)) = block.url.trim_start_matches("data:").split_once(',') else {
+        let payload = block.url.trim_start_matches("data:").to_string();
+        let Some((header, data)) = payload.split_once(',') else {
             bail!("content[{index}] has an invalid image data URI");
         };
         let Some(media) = header.strip_suffix(";base64") else {
@@ -1032,7 +1201,10 @@ pub fn decode_tool_images(from: Protocol, value: &Value) -> Result<ToolResult> {
 /// Splits a parsed tool result into Chat tool-message text and image parts.
 pub fn chat_tool_images(result: &BridgeBlock) -> (String, Vec<BridgeBlock>) {
     let Some(parts) = result.result.blocks() else {
-        return (crate::protocol::content::bridge_tool_result_content(&result.result.raw()), Vec::new());
+        return (
+            crate::protocol::content::bridge_tool_result_content(&result.result.raw()),
+            Vec::new(),
+        );
     };
     let mut text = String::new();
     let mut images = Vec::new();
@@ -1059,7 +1231,9 @@ pub fn chat_tool_images(result: &BridgeBlock) -> (String, Vec<BridgeBlock>) {
 /// Renders a parsed tool result as Responses output content.
 pub fn responses_tool_content(result: &ToolResult) -> Value {
     let Some(parts) = result.blocks() else {
-        return Value::String(crate::protocol::content::bridge_tool_result_content(&result.raw()));
+        return Value::String(crate::protocol::content::bridge_tool_result_content(
+            &result.raw(),
+        ));
     };
     let mut content = Vec::with_capacity(parts.len());
     for part in parts {
@@ -1108,7 +1282,8 @@ pub fn normalize_tool_reasoning_history(
     upstream_url: &str,
     input: &mut JMap,
 ) -> bool {
-    let vendor = is_reasoning_vendor_identifier(model) || is_reasoning_vendor_identifier(upstream_url);
+    let vendor =
+        is_reasoning_vendor_identifier(model) || is_reasoning_vendor_identifier(upstream_url);
     let widened = vendor || request_enables_reasoning(input);
     match protocol {
         Protocol::Chat => {
@@ -1155,12 +1330,10 @@ pub fn request_enables_reasoning(input: &JMap) -> bool {
                 }
             }
             Value::Object(_) => {
-                let mode = jsonutil::first_string(&[
-                    string_of(value, "type"),
-                    string_of(value, "effort"),
-                ])
-                .trim()
-                .to_ascii_lowercase();
+                let mode =
+                    jsonutil::first_string(&[string_of(value, "type"), string_of(value, "effort")])
+                        .trim()
+                        .to_ascii_lowercase();
                 if mode == "none" || mode == "disabled" {
                     continue;
                 }
@@ -1234,7 +1407,11 @@ fn normalize_anthropic_tool_thinking_history(input: &mut JMap) -> bool {
             let Some(block) = raw_block.as_object_mut() else {
                 continue;
             };
-            match block.get("type").and_then(Value::as_str).unwrap_or_default() {
+            match block
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
                 "thinking" => {
                     has_thinking = true;
                     if block.remove("signature").is_some() {
@@ -1272,7 +1449,8 @@ fn normalize_anthropic_tool_thinking_history(input: &mut JMap) -> bool {
                 0,
                 jsonutil::parse_json_or_string(&format!(
                     "{{\"type\":\"thinking\",\"thinking\":{}}}",
-                    serde_json::to_string(TOOL_REASONING_PLACEHOLDER).unwrap_or_else(|_| "\"\"".into())
+                    serde_json::to_string(TOOL_REASONING_PLACEHOLDER)
+                        .unwrap_or_else(|_| "\"\"".into())
                 )),
             );
             changed = true;
@@ -1282,9 +1460,7 @@ fn normalize_anthropic_tool_thinking_history(input: &mut JMap) -> bool {
 }
 
 fn anthropic_content_has_type(content: &[Value], kind: &str) -> bool {
-    content
-        .iter()
-        .any(|block| string_of(block, "type") == kind)
+    content.iter().any(|block| string_of(block, "type") == kind)
 }
 
 /// Applies an operator-forced reasoning level to a prepared upstream body.
@@ -1365,12 +1541,15 @@ fn request_disables_reasoning(protocol: Protocol, body: &JMap) -> bool {
                 || reasoning_disabled(body.get("thinking").unwrap_or(&Value::Null))
         }
         Protocol::Responses => {
-            reasoning_disabled(&string_at(&Value::Object(body.clone()), &["reasoning", "effort"]).into())
-                || reasoning_disabled(body.get("reasoning_effort").unwrap_or(&Value::Null))
+            reasoning_disabled(
+                &string_at(&Value::Object(body.clone()), &["reasoning", "effort"]).into(),
+            ) || reasoning_disabled(body.get("reasoning_effort").unwrap_or(&Value::Null))
         }
         Protocol::Anthropic => {
             reasoning_disabled(body.get("thinking").unwrap_or(&Value::Null))
-                || reasoning_disabled(&string_at(&Value::Object(body.clone()), &["output_config", "effort"]).into())
+                || reasoning_disabled(
+                    &string_at(&Value::Object(body.clone()), &["output_config", "effort"]).into(),
+                )
                 || reasoning_disabled(body.get("effort").unwrap_or(&Value::Null))
         }
         Protocol::SystemOne => false,
@@ -1409,5 +1588,8 @@ fn client_effort_explicit(protocol: Protocol, body: &JMap) -> bool {
 }
 
 fn valid_forced_effort(effort: &str) -> bool {
-    matches!(effort, "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none")
+    matches!(
+        effort,
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none"
+    )
 }

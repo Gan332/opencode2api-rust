@@ -265,7 +265,12 @@ async fn probe_pass(
 ) -> std::result::Result<IpAddr, ProbeError> {
     use std::collections::HashMap;
     let mut stats: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut pending = block_rounds(endpoints, endpoint_block_dead, skip_dead, PROBE_ATTEMPTS_PER_BLOCK);
+    let mut pending = block_rounds(
+        endpoints,
+        endpoint_block_dead,
+        skip_dead,
+        PROBE_ATTEMPTS_PER_BLOCK,
+    );
     let mut last_error = String::new();
     let mut attempted = 0usize;
     for endpoint in endpoints {
@@ -291,7 +296,8 @@ async fn probe_pass(
             {
                 Ok(Ok(address)) => {
                     if address.is_ipv4() != expect_v4 {
-                        last_error = format!("WARP trace reported the wrong address family: {address}");
+                        last_error =
+                            format!("WARP trace reported the wrong address family: {address}");
                         continue;
                     }
                     remember_endpoint(endpoint);

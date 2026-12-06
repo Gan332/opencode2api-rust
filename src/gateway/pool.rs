@@ -2,11 +2,10 @@
 
 use crate::config::{self, Config};
 use once_cell::sync::Lazy;
-use parking_lot::Mutex;
 use reqwest::Client;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,7 +22,6 @@ pub struct ProxyTransport {
     pub keys_only: bool,
     pub client: Client,
     healthy: AtomicBool,
-    checking: AtomicBool,
     blocked_until: AtomicU64,
 }
 
@@ -49,9 +47,9 @@ pub struct ProxyTransports {
 impl ProxyTransports {
     pub fn from_config(cfg: &Config) -> Arc<Self> {
         let connect = Duration::from_secs(cfg.performance.connect_timeout_seconds.max(1) as u64);
-        let timeout = cfg.performance.attempt_timeout(Duration::from_secs(
-            cfg.retry.timeout_seconds.max(1) as u64,
-        ));
+        let timeout = cfg
+            .performance
+            .attempt_timeout(Duration::from_secs(cfg.retry.timeout_seconds.max(1) as u64));
         let idle = cfg.performance.max_idle_conns_per_host.max(1) as usize;
         let mut items = Vec::new();
         for (index, raw) in cfg.runtime_proxies().into_iter().enumerate() {
@@ -74,7 +72,6 @@ impl ProxyTransports {
                 keys_only: false,
                 client,
                 healthy: AtomicBool::new(true),
-                checking: AtomicBool::new(false),
                 blocked_until: AtomicU64::new(0),
             }));
         }
@@ -197,9 +194,7 @@ impl AnonymousNodes {
         if self.nodes.is_empty() {
             return false;
         }
-        self.nodes
-            .iter()
-            .all(|node| node.proxy.blocked(now))
+        self.nodes.iter().all(|node| node.proxy.blocked(now))
     }
 
     pub fn cursor_for_proxy(self: &Arc<Self>, proxy: &Arc<ProxyTransport>) -> AnonymousCursor {
@@ -322,8 +317,10 @@ impl AnonymousNodes {
         if pause > self.backoff.max || pause.is_zero() {
             pause = self.backoff.max;
         }
-        self.breaker_until
-            .store(now_nanos().saturating_add(pause.as_nanos() as u64), Ordering::Relaxed);
+        self.breaker_until.store(
+            now_nanos().saturating_add(pause.as_nanos() as u64),
+            Ordering::Relaxed,
+        );
         self.probing.store(false, Ordering::Relaxed);
         (pause, true)
     }
@@ -374,12 +371,15 @@ impl AnonymousNodes {
         if retry_after > delay {
             delay = retry_after.min(self.cooldown.saturating_mul(8));
         }
-        node.cooldown_until
-            .store(now_nanos().saturating_add(delay.as_nanos() as u64), Ordering::Relaxed);
+        node.cooldown_until.store(
+            now_nanos().saturating_add(delay.as_nanos() as u64),
+            Ordering::Relaxed,
+        );
     }
 }
 
 impl AnonymousCursor {
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<Arc<AnonymousNode>> {
         let pool = self.pool.clone()?;
         if pool.nodes.is_empty() {
@@ -400,7 +400,7 @@ impl AnonymousCursor {
         let now = now_nanos();
         let blocked = |node: &AnonymousNode| node.proxy.blocked(now);
         while self.offset < n {
-            let index = ((self.start.max(0) as usize + self.offset) % n) as usize;
+            let index = (self.start.max(0) as usize + self.offset) % n;
             self.offset += 1;
             let node = pool.nodes[index].clone();
             if blocked(&node) {
@@ -415,7 +415,7 @@ impl AnonymousCursor {
         }
         if pool.has_pool {
             for _ in 0..n {
-                let index = ((self.start.max(0) as usize + self.offset) % n) as usize;
+                let index = (self.start.max(0) as usize + self.offset) % n;
                 self.offset += 1;
                 let node = pool.nodes[index].clone();
                 if node.proxy.pool && !blocked(&node) {
@@ -427,7 +427,7 @@ impl AnonymousCursor {
         let mut earliest = u64::MAX;
         let mut choice_healthy = false;
         for step in 0..n {
-            let index = ((self.start.max(0) as usize + step) % n) as usize;
+            let index = (self.start.max(0) as usize + step) % n;
             if self.used[index] {
                 continue;
             }

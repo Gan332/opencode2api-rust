@@ -67,7 +67,10 @@ impl BridgeStreamParser {
     pub fn parse(&mut self, event_name: &str, data: &str) -> Result<Vec<BridgeStreamEvent>> {
         if data == "[DONE]" {
             if self.protocol != Protocol::Chat {
-                bail!("unexpected [DONE] terminator for {} stream", self.protocol.as_str());
+                bail!(
+                    "unexpected [DONE] terminator for {} stream",
+                    self.protocol.as_str()
+                );
             }
             return Ok(vec![BridgeStreamEvent::kind("done")]);
         }
@@ -174,7 +177,10 @@ impl BridgeStreamParser {
                 let name = string_of(&function, "name");
                 if !name.is_empty() {
                     let merged = merge_tool_name(
-                        self.tool_names.get(&key).cloned().unwrap_or_default(),
+                        self.tool_names
+                            .get(&key)
+                            .map(String::as_str)
+                            .unwrap_or_default(),
                         &name,
                     );
                     self.tool_names.insert(key.clone(), merged);
@@ -854,7 +860,12 @@ impl BridgeStreamEncoder {
         if !self.started
             && matches!(
                 event.kind.as_str(),
-                "start" | "reasoning" | "reasoning_signature" | "text" | "tool_start" | "tool_delta"
+                "start"
+                    | "reasoning"
+                    | "reasoning_signature"
+                    | "text"
+                    | "tool_start"
+                    | "tool_delta"
             )
         {
             self.start()?;
@@ -865,7 +876,8 @@ impl BridgeStreamEncoder {
                 if !event.encrypted.is_empty() {
                     self.reasoning_encrypted = event.encrypted.clone();
                     if self.target != Protocol::Responses && text.is_empty() {
-                        text = crate::protocol::bridge::ANTHROPIC_REDACTED_THINKING_PLACEHOLDER.into();
+                        text =
+                            crate::protocol::bridge::ANTHROPIC_REDACTED_THINKING_PLACEHOLDER.into();
                     }
                     if self.target == Protocol::Responses && text.is_empty() {
                         return self.start_reasoning();
@@ -987,9 +999,12 @@ impl BridgeStreamEncoder {
     }
 
     fn any_tool_started(&self) -> bool {
-        self.order
-            .iter()
-            .any(|key| self.tools.get(key).map(|tool| tool.started).unwrap_or(false))
+        self.order.iter().any(|key| {
+            self.tools
+                .get(key)
+                .map(|tool| tool.started)
+                .unwrap_or(false)
+        })
     }
 
     fn start(&mut self) -> Result<()> {
@@ -1497,7 +1512,8 @@ impl BridgeStreamEncoder {
                         });
                     }
                 }
-                let completed = encode_bridge_response(Protocol::Responses, &response, &self.renames);
+                let completed =
+                    encode_bridge_response(Protocol::Responses, &response, &self.renames);
                 let seq = self.next_sequence();
                 let data = jsonutil::parse_json_or_string(&format!(
                     "{{\"type\":\"response.completed\",\"response\":{},\"sequence_number\":{seq}}}",
@@ -1613,7 +1629,8 @@ impl BridgeStreamEncoder {
             Protocol::Anthropic => {
                 let data = jsonutil::parse_json_or_string(&format!(
                     "{{\"type\":\"error\",\"error\":{{\"type\":{},\"message\":{}}}}}",
-                    serde_json::to_string(error_type).unwrap_or_else(|_| "\"upstream_error\"".into()),
+                    serde_json::to_string(error_type)
+                        .unwrap_or_else(|_| "\"upstream_error\"".into()),
                     serde_json::to_string(message).unwrap_or_else(|_| "\"\"".into())
                 ));
                 self.sse("error", &data.to_string());
@@ -1625,7 +1642,8 @@ impl BridgeStreamEncoder {
                         "error".into(),
                         jsonutil::parse_json_or_string(&format!(
                             "{{\"code\":{},\"message\":{}}}",
-                            serde_json::to_string(error_type).unwrap_or_else(|_| "\"upstream_error\"".into()),
+                            serde_json::to_string(error_type)
+                                .unwrap_or_else(|_| "\"upstream_error\"".into()),
                             serde_json::to_string(message).unwrap_or_else(|_| "\"\"".into())
                         )),
                     );
@@ -1641,7 +1659,8 @@ impl BridgeStreamEncoder {
                 let data = jsonutil::parse_json_or_string(&format!(
                     "{{\"error\":{{\"message\":{},\"type\":{},\"param\":null,\"code\":null}}}}",
                     serde_json::to_string(message).unwrap_or_else(|_| "\"\"".into()),
-                    serde_json::to_string(error_type).unwrap_or_else(|_| "\"upstream_error\"".into())
+                    serde_json::to_string(error_type)
+                        .unwrap_or_else(|_| "\"upstream_error\"".into())
                 ));
                 self.sse("", &data.to_string());
                 self.raw_sse("", "[DONE]");
@@ -1835,7 +1854,9 @@ pub fn collapse_stream(data: &[u8], protocol: Protocol, model: &str) -> Result<V
                         reasoning_index = Some(response.reasoning.len() - 1);
                     }
                     if let Some(index) = reasoning_index {
-                        response.reasoning[index].signature.push_str(&event.signature);
+                        response.reasoning[index]
+                            .signature
+                            .push_str(&event.signature);
                     }
                 }
                 "tool_start" | "tool_delta" => {

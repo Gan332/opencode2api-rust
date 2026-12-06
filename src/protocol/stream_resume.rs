@@ -52,7 +52,12 @@ pub struct ResumeAccumulator {
 }
 
 impl ResumeAccumulator {
-    pub fn observe(&mut self, parser: &mut BridgeStreamParser, event_name: &str, data: &str) -> Result<Vec<BridgeStreamEvent>> {
+    pub fn observe(
+        &mut self,
+        parser: &mut BridgeStreamParser,
+        event_name: &str,
+        data: &str,
+    ) -> Result<Vec<BridgeStreamEvent>> {
         let events = parser.parse(event_name, data)?;
         for event in &events {
             match event.kind.as_str() {
@@ -73,7 +78,13 @@ impl ResumeAccumulator {
         Ok(events)
     }
 
-    pub fn skip_reason(&self, parse_error: bool, upstream_error: bool, segment_delivered: bool, resumes_left: bool) -> &'static str {
+    pub fn skip_reason(
+        &self,
+        parse_error: bool,
+        upstream_error: bool,
+        segment_delivered: bool,
+        resumes_left: bool,
+    ) -> &'static str {
         if parse_error {
             "invalid_stream"
         } else if upstream_error {

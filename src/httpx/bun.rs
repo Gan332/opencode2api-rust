@@ -127,10 +127,7 @@ pub fn bun_request_head(
         head.push_str("Accept-Encoding: gzip, deflate, br, zstd\r\n");
     }
     if body_length.is_some() && !wrote_length {
-        head.push_str(&format!(
-            "Content-Length: {}\r\n",
-            body_length.unwrap_or(0)
-        ));
+        head.push_str(&format!("Content-Length: {}\r\n", body_length.unwrap_or(0)));
     }
     head.push_str("\r\n");
     Ok((head.into_bytes(), !has_encoding))
@@ -165,6 +162,7 @@ fn valid_header_field(name: &str, value: &str) -> bool {
     true
 }
 
+#[allow(deprecated)]
 pub fn bun_tls_config() -> Result<rustls::ClientConfig> {
     use rustls::crypto::ring;
     let mut roots = rustls::RootCertStore::empty();
@@ -173,7 +171,9 @@ pub fn bun_tls_config() -> Result<rustls::ClientConfig> {
     provider
         .cipher_suites
         .sort_by_key(|suite| cipher_rank(suite.suite()));
-    provider.kx_groups.sort_by_key(|group| kx_rank(group.name()));
+    provider
+        .kx_groups
+        .sort_by_key(|group| kx_rank(group.name()));
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)

@@ -128,7 +128,7 @@ impl Registrar {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
-            .max_idle_per_host(4)
+            .pool_max_idle_per_host(4)
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -176,21 +176,35 @@ impl Registrar {
             "locale": "en_US",
         });
         let body = serde_json::to_vec(&request)?;
-        let mut created: DeviceEnvelope = self.do_json("POST", "/reg", Some(&body), "").await
+        let mut created: DeviceEnvelope = self
+            .do_json("POST", "/reg", Some(&body), "")
+            .await
             .map_err(|error| anyhow::anyhow!("create WARP device: {error}"))?;
         if created.result.id.is_empty() || created.result.token.is_empty() {
-            return Err(anyhow::anyhow!("create WARP device: response omitted id or token"));
+            return Err(anyhow::anyhow!(
+                "create WARP device: response omitted id or token"
+            ));
         }
         if !created.result.warp_enabled || !has_device_config(&created.result) {
             let enabled = serde_json::to_vec(&serde_json::json!({"warp_enabled": true}))?;
             let patched: DeviceEnvelope = self
-                .do_json("PATCH", &format!("/reg/{}", created.result.id), Some(&enabled), &created.result.token)
+                .do_json(
+                    "PATCH",
+                    &format!("/reg/{}", created.result.id),
+                    Some(&enabled),
+                    &created.result.token,
+                )
                 .await
                 .map_err(|error| anyhow::anyhow!("enable WARP device: {error}"))?;
             created = patched;
             if !created.result.warp_enabled || !has_device_config(&created.result) {
                 created = self
-                    .do_json("GET", &format!("/reg/{}", created.result.id), None, &created.result.token)
+                    .do_json(
+                        "GET",
+                        &format!("/reg/{}", created.result.id),
+                        None,
+                        &created.result.token,
+                    )
                     .await
                     .map_err(|error| anyhow::anyhow!("read WARP device: {error}"))?;
             }
@@ -235,7 +249,9 @@ impl Registrar {
             peer_public_key = DEFAULT_PEER.to_string();
         }
         if addresses.v4.is_empty() && addresses.v6.is_empty() {
-            return Err(anyhow::anyhow!("read WARP device: config omitted both IP addresses"));
+            return Err(anyhow::anyhow!(
+                "read WARP device: config omitted both IP addresses"
+            ));
         }
         Ok(Registration {
             id: created.result.id,
@@ -335,7 +351,8 @@ impl Default for Registrar {
 }
 
 fn has_device_config(result: &DeviceResult) -> bool {
-    !result.config.interface.addresses.v4.is_empty() || !result.config.interface.addresses.v6.is_empty()
+    !result.config.interface.addresses.v4.is_empty()
+        || !result.config.interface.addresses.v6.is_empty()
 }
 
 fn wireguard_keypair() -> anyhow::Result<(String, String)> {
@@ -359,10 +376,9 @@ pub fn parse_retry_after(value: &str) -> Duration {
             return Duration::from_secs(seconds);
         }
     }
-    if let Ok(when) = time::OffsetDateTime::parse(
-        value,
-        &time::format_description::well_known::Rfc2822,
-    ) {
+    if let Ok(when) =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+    {
         let now = time::OffsetDateTime::now_utc();
         if when > now {
             return (when - now).unsigned_abs();

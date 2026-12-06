@@ -13,4 +13,4 @@ pub mod telemetry;
 pub mod warp;
 pub mod webui;
 
-pub use jsonutil::{JMap, JValue, json, json_opt};
+pub use jsonutil::{json, json_opt, JMap, JValue};

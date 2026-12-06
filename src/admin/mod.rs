@@ -12,14 +12,14 @@ use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
-use tower::ServiceExt;
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
+use tower::ServiceExt;
 
 use crate::gateway::errors::{json_response, text_response};
 
@@ -59,7 +59,11 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(manager: Arc<RuntimeController>, monitor: Arc<Metrics>, logs: Arc<LogBroker>) -> Self {
+    pub fn new(
+        manager: Arc<RuntimeController>,
+        monitor: Arc<Metrics>,
+        logs: Arc<LogBroker>,
+    ) -> Self {
         Self {
             manager,
             monitor,
@@ -104,7 +108,10 @@ impl Server {
             .route("/api/zen/auth", delete(zen_oauth_cancel))
             .route("/api/zen/connection", delete(zen_oauth_disconnect))
             .route("/api/api-keys", get(list_api_keys).post(create_api_key))
-            .route("/api/api-keys/{id}", patch(update_api_key).delete(delete_api_key))
+            .route(
+                "/api/api-keys/{id}",
+                patch(update_api_key).delete(delete_api_key),
+            )
             .route("/api/logs", get(list_logs))
             .route("/api/logs/stream", get(stream_logs))
             .route("/", get(index))
@@ -125,13 +132,15 @@ impl Server {
     }
 
     fn require_session(&self, headers: &HeaderMap) -> Result<Session, Response> {
-        self.session_for(headers).map(|(_, session)| session).ok_or_else(|| {
-            json_response(
-                StatusCode::UNAUTHORIZED,
-                &json!({"error": "authentication required"}),
-                "",
-            )
-        })
+        self.session_for(headers)
+            .map(|(_, session)| session)
+            .ok_or_else(|| {
+                json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({"error": "authentication required"}),
+                    "",
+                )
+            })
     }
 
     fn require_csrf(&self, headers: &HeaderMap) -> Result<Session, Response> {
@@ -164,7 +173,10 @@ async fn security_headers(
         ),
     );
     headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
-    headers.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+    headers.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
     headers.insert(
         "Permissions-Policy",
@@ -194,7 +206,11 @@ async fn login(State(server): State<Arc<Server>>, headers: HeaderMap, body: Byte
     {
         let mut logins = server.logins.lock();
         let window = logins.entry(remote.clone()).or_default();
-        if window.started.map(|started| started.elapsed() > LOGIN_WINDOW).unwrap_or(true) {
+        if window
+            .started
+            .map(|started| started.elapsed() > LOGIN_WINDOW)
+            .unwrap_or(true)
+        {
             window.failures = 0;
             window.started = Some(Instant::now());
         }
@@ -267,11 +283,7 @@ async fn session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Respo
             &json!({"authenticated": true, "csrf_token": session.csrf}),
             "",
         ),
-        Err(_) => json_response(
-            StatusCode::OK,
-            &json!({"authenticated": false}),
-            "",
-        ),
+        Err(_) => json_response(StatusCode::OK, &json!({"authenticated": false}), ""),
     }
 }
 
@@ -285,7 +297,9 @@ async fn logout(State(server): State<Arc<Server>>, headers: HeaderMap) -> Respon
     let mut response = json_response(StatusCode::OK, &json!({"ok": true}), "");
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static("opencode2api_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
+        HeaderValue::from_static(
+            "opencode2api_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
+        ),
     );
     response
 }
@@ -370,7 +384,11 @@ async fn get_config(State(server): State<Arc<Server>>, headers: HeaderMap) -> Re
     json_response(StatusCode::OK, &view, "")
 }
 
-async fn put_config(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn put_config(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
@@ -388,27 +406,19 @@ async fn put_config(State(server): State<Arc<Server>>, headers: HeaderMap, body:
     let mut candidate = current.clone();
     match resolve_secret_inputs(request.get("server_keys"), &current.server_keys) {
         Ok(value) => candidate.server_keys = value,
-        Err(error) => {
-            return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), "")
-        }
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), ""),
     }
     match resolve_secret_inputs(request.get("zen_keys"), &current.zen_keys) {
         Ok(value) => candidate.zen_keys = value,
-        Err(error) => {
-            return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), "")
-        }
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), ""),
     }
     match resolve_secret_inputs(request.get("go_keys"), &current.go_keys) {
         Ok(value) => candidate.go_keys = value,
-        Err(error) => {
-            return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), "")
-        }
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), ""),
     }
     match resolve_secret_inputs(request.get("proxies"), &current.proxies) {
         Ok(value) => candidate.proxies = value,
-        Err(error) => {
-            return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), "")
-        }
+        Err(error) => return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), ""),
     }
     if let Some(value) = request.get("listen").and_then(Value::as_str) {
         candidate.listen = value.to_string();
@@ -437,12 +447,8 @@ async fn put_config(State(server): State<Arc<Server>>, headers: HeaderMap, body:
         replace_config_field(&request, "reasoning", &mut candidate.reasoning),
         replace_config_field(&request, "prefer", &mut candidate.prefer),
     ];
-    for error in replacement_errors.into_iter().flatten() {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            &json!({"error": error}),
-            "",
-        );
+    if let Some(error) = replacement_errors.into_iter().flatten().next() {
+        return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), "");
     }
     if let Some(webui) = request.get("webui") {
         if let Some(value) = webui.get("enabled").and_then(Value::as_bool) {
@@ -507,7 +513,10 @@ fn resolve_secret_inputs(value: Option<&Value>, current: &[String]) -> Result<Ve
         if id.is_empty() {
             continue;
         }
-        let Some(found) = current.iter().find(|entry| config::fingerprint(entry) == id) else {
+        let Some(found) = current
+            .iter()
+            .find(|entry| config::fingerprint(entry) == id)
+        else {
             return Err(format!("unknown secret id {id}"));
         };
         resolved.push(found.to_string());
@@ -520,9 +529,7 @@ fn replace_config_field<T: serde::de::DeserializeOwned>(
     key: &str,
     target: &mut T,
 ) -> Option<String> {
-    let Some(value) = request.get(key) else {
-        return None;
-    };
+    let value = request.get(key)?;
     match serde_json::from_value(value.clone()) {
         Ok(parsed) => {
             *target = parsed;
@@ -546,7 +553,11 @@ async fn reload_config(State(server): State<Arc<Server>>, headers: HeaderMap) ->
     }
 }
 
-async fn reveal_config(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn reveal_config(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
@@ -603,17 +614,18 @@ async fn check_proxy(State(server): State<Arc<Server>>, headers: HeaderMap) -> R
         let checked = server.manager.check_proxy(&value).await;
         let mut entry = serde_json::to_value(checked).unwrap_or(Value::Null);
         if let Some(object) = entry.as_object_mut() {
-            object.insert(
-                "proxy".into(),
-                Value::String(config::redact_url(&value)),
-            );
+            object.insert("proxy".into(), Value::String(config::redact_url(&value)));
         }
         results.push(entry);
     }
     json_response(StatusCode::OK, &json!({"results": results}), "")
 }
 
-async fn update_account(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn update_account(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
@@ -706,7 +718,11 @@ fn allow_debug(server: &Server, client: &str) -> bool {
     let mut attempts = server.debug_attempts.lock();
     let now = Instant::now();
     let window = attempts.entry(client.to_string()).or_default();
-    if window.started.map(|started| started.elapsed() >= Duration::from_secs(60)).unwrap_or(true) {
+    if window
+        .started
+        .map(|started| started.elapsed() >= Duration::from_secs(60))
+        .unwrap_or(true)
+    {
         window.failures = 0;
         window.started = Some(now);
     }
@@ -781,7 +797,11 @@ fn classify_key_test(status: u16) -> String {
     .to_string()
 }
 
-async fn debug_inference(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn debug_inference(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
@@ -814,11 +834,7 @@ async fn debug_inference(State(server): State<Arc<Server>>, headers: HeaderMap, 
             "",
         );
     };
-    let Some(mut payload) = request
-        .get("request")
-        .and_then(Value::as_object)
-        .cloned()
-    else {
+    let Some(mut payload) = request.get("request").and_then(Value::as_object).cloned() else {
         return json_response(
             StatusCode::BAD_REQUEST,
             &json!({"error": "request must be a JSON object", "code": "invalid_request"}),
@@ -838,7 +854,11 @@ async fn debug_inference(State(server): State<Arc<Server>>, headers: HeaderMap, 
             "",
         );
     }
-    let key = request.get("key").and_then(Value::as_object).cloned().unwrap_or_default();
+    let key = request
+        .get("key")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let mut key_mode = key
         .get("mode")
         .and_then(Value::as_str)
@@ -877,11 +897,14 @@ async fn debug_inference(State(server): State<Arc<Server>>, headers: HeaderMap, 
         });
     }
     if let Some(relay) = request.get("relay").and_then(Value::as_object) {
-        let empty = relay.is_empty()
-            || (relay.get("index").is_none() && relay.get("name").is_none());
+        let empty =
+            relay.is_empty() || (relay.get("index").is_none() && relay.get("name").is_none());
         if !empty {
             let known = server.manager.debug_relays();
-            let name = relay.get("name").and_then(Value::as_str).unwrap_or_default();
+            let name = relay
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let index = relay.get("index").and_then(Value::as_u64);
             let matched = known.iter().enumerate().any(|(position, candidate)| {
                 if let Some(index) = index {
@@ -889,10 +912,7 @@ async fn debug_inference(State(server): State<Arc<Server>>, headers: HeaderMap, 
                         return false;
                     }
                 }
-                if !name.is_empty() && name != candidate {
-                    return false;
-                }
-                true
+                name.is_empty() || name == candidate
             });
             if !matched {
                 return json_response(
@@ -1023,12 +1043,19 @@ async fn availability(State(server): State<Arc<Server>>, headers: HeaderMap) -> 
     )
 }
 
-async fn restore_model(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn restore_model(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let model = request.get("model").and_then(Value::as_str).unwrap_or_default();
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if model.is_empty() {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -1046,13 +1073,23 @@ async fn restore_model(State(server): State<Arc<Server>>, headers: HeaderMap, bo
     }
 }
 
-async fn manual_model(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn manual_model(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let group = request.get("group").and_then(Value::as_str).unwrap_or_default();
-    let model = request.get("model").and_then(Value::as_str).unwrap_or_default();
+    let group = request
+        .get("group")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     match server.manager.select_rotation(group, model) {
         Ok(()) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
         Err(error) => json_response(
@@ -1087,10 +1124,18 @@ async fn get_rotation(State(server): State<Arc<Server>>, headers: HeaderMap) -> 
     if let Err(response) = server.require_session(&headers) {
         return response;
     }
-    json_response(StatusCode::OK, &json!(server.manager.rotation_snapshot()), "")
+    json_response(
+        StatusCode::OK,
+        &json!(server.manager.rotation_snapshot()),
+        "",
+    )
 }
 
-async fn save_rotation(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn save_rotation(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
@@ -1108,13 +1153,23 @@ async fn save_rotation(State(server): State<Arc<Server>>, headers: HeaderMap, bo
     }
 }
 
-async fn select_rotation(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn select_rotation(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let group = request.get("group").and_then(Value::as_str).unwrap_or_default();
-    let model = request.get("model").and_then(Value::as_str).unwrap_or_default();
+    let group = request
+        .get("group")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     match server.manager.select_rotation(group, model) {
         Ok(()) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
         Err(error) => json_response(
@@ -1131,7 +1186,8 @@ async fn fetch_quota(endpoint: &str, key: &str) -> Result<Value, String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "暂时无法连接 OpenCode，请稍后刷新".to_string())?;
-    let session = identity::canonical_session_id(&format!("quota\u{0}{}", config::fingerprint(key)));
+    let session =
+        identity::canonical_session_id(&format!("quota\u{0}{}", config::fingerprint(key)));
     let response = client
         .get(endpoint)
         .header("Authorization", format!("Bearer {key}"))
@@ -1156,8 +1212,8 @@ async fn fetch_quota(endpoint: &str, key: &str) -> Result<Value, String> {
         .bytes()
         .await
         .map_err(|_| "OpenCode 返回的额度格式无法识别".to_string())?;
-    let value: Value = serde_json::from_slice(&body)
-        .map_err(|_| "OpenCode 返回的额度格式无法识别".to_string())?;
+    let value: Value =
+        serde_json::from_slice(&body).map_err(|_| "OpenCode 返回的额度格式无法识别".to_string())?;
     let usage = value
         .get("usage")
         .and_then(Value::as_object)
@@ -1168,16 +1224,25 @@ async fn fetch_quota(endpoint: &str, key: &str) -> Result<Value, String> {
             return Err("OpenCode 返回的额度窗口不完整".to_string());
         };
         let percent = item.get("percent").and_then(Value::as_f64);
-        let status = item.get("status").and_then(Value::as_str).unwrap_or_default();
-        let resets_at = item.get("resetsAt").and_then(Value::as_str).unwrap_or_default();
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let resets_at = item
+            .get("resetsAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let Some(percent) = percent else {
             return Err("OpenCode 返回的额度窗口不完整".to_string());
         };
         if !(0.0..=100.0).contains(&percent)
             || resets_at.is_empty()
             || (status != "ok" && status != "rate-limited")
-            || time::OffsetDateTime::parse(resets_at, &time::format_description::well_known::Rfc3339)
-                .is_err()
+            || time::OffsetDateTime::parse(
+                resets_at,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .is_err()
         {
             return Err("OpenCode 返回的额度窗口不完整".to_string());
         }
@@ -1201,8 +1266,7 @@ async fn model_quotas(State(server): State<Arc<Server>>, headers: HeaderMap) -> 
     let cfg = server.manager.config();
     let mut accounts: Vec<Value> = Vec::new();
     let mut source = String::new();
-    if cfg.go_oauth.is_some() {
-        let connection = cfg.go_oauth.as_ref().unwrap();
+    if let Some(connection) = cfg.go_oauth.as_ref() {
         accounts.push(json!({
             "id": config::fingerprint(&format!(
                 "{}\u{0}{}",
@@ -1339,6 +1403,14 @@ async fn oauth_poll(server: &Server, plan: oauth::Plan) -> Response {
             "",
         );
     };
+    if OffsetDateTime::now_utc() - pending.started > time::Duration::minutes(15) {
+        server.oauth.lock().remove(plan.as_str());
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "sign-in expired, start a new one"}),
+            "",
+        );
+    }
     let token = match server.oauth_client.poll(&pending.device_code).await {
         Ok(token) => token,
         Err(error) => {
@@ -1346,11 +1418,7 @@ async fn oauth_poll(server: &Server, plan: oauth::Plan) -> Response {
             if message.contains("awaiting approval") || message.contains("slow down") {
                 return json_response(StatusCode::ACCEPTED, &json!({"pending": true}), "");
             }
-            return json_response(
-                StatusCode::BAD_GATEWAY,
-                &json!({"error": message}),
-                "",
-            );
+            return json_response(StatusCode::BAD_GATEWAY, &json!({"error": message}), "");
         }
     };
     let (user, _organizations) = match server.oauth_client.identify(&token).await {
@@ -1363,15 +1431,19 @@ async fn oauth_poll(server: &Server, plan: oauth::Plan) -> Response {
             )
         }
     };
-    let routes = match server.oauth_client.discover_for_plan(
-        &oauth::Credential {
-            access_token: token.access_token.clone(),
-            refresh_token: token.refresh_token.clone(),
-            expires_at: token.expires_at,
-            ..Default::default()
-        },
-        pending.plan,
-    ).await {
+    let routes = match server
+        .oauth_client
+        .discover_for_plan(
+            &oauth::Credential {
+                access_token: token.access_token.clone(),
+                refresh_token: token.refresh_token.clone(),
+                expires_at: token.expires_at,
+                ..Default::default()
+            },
+            pending.plan,
+        )
+        .await
+    {
         Ok(routes) => routes,
         Err(error) => {
             return json_response(
@@ -1586,7 +1658,11 @@ struct CreateKeyRequest {
     value: String,
 }
 
-async fn create_api_key(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn create_api_key(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
@@ -1632,11 +1708,8 @@ async fn create_api_key(State(server): State<Arc<Server>>, headers: HeaderMap, b
     match result {
         Ok(_) => {
             let view = api_key_view(&server.manager.config(), &server.monitor);
-            let mut response = json_response(
-                StatusCode::CREATED,
-                &json!({"key": key, "keys": view}),
-                "",
-            );
+            let mut response =
+                json_response(StatusCode::CREATED, &json!({"key": key, "keys": view}), "");
             response
                 .headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1677,7 +1750,9 @@ fn change_api_key(
         }
     }
     if cfg.first_enabled_server_key().is_empty() {
-        return Err(anyhow::anyhow!("至少保留一个启用的 API Key，请先创建替代密钥"));
+        return Err(anyhow::anyhow!(
+            "至少保留一个启用的 API Key，请先创建替代密钥"
+        ));
     }
     Ok(())
 }
@@ -1812,7 +1887,10 @@ async fn index() -> Response {
     serve_asset("index.html")
 }
 
-async fn static_asset(State(_server): State<Arc<Server>>, request: axum::extract::Request) -> Response {
+async fn static_asset(
+    State(_server): State<Arc<Server>>,
+    request: axum::extract::Request,
+) -> Response {
     let path = request.uri().path().trim_start_matches('/').to_string();
     if path.starts_with("api/") {
         return json_response(
@@ -1843,10 +1921,9 @@ fn serve_asset(path: &str) -> Response {
         HeaderValue::from_str(mime.as_ref())
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
 

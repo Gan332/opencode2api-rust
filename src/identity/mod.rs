@@ -1,6 +1,6 @@
 //! Stable session identities and request IDs sent to the upstream.
 
-use crate::jsonutil::{self, JMap, JValue};
+use crate::jsonutil::{self, JMap};
 use http::HeaderMap;
 use once_cell::sync::Lazy;
 use rand::RngCore;
@@ -179,7 +179,9 @@ pub fn canonical_session_id(signal: &str) -> String {
     hasher.update(signal.as_bytes());
     let sum = hasher.finalize();
     let time_part = descending_time_part(now(), &sum[..6]);
-    let value = sum[6..16].iter().fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte));
+    let value = sum[6..16]
+        .iter()
+        .fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte));
     let random_part = base62_fixed(value, 14);
     format!("ses_{time_part}{random_part}")
 }
@@ -241,8 +243,7 @@ struct MessageStore {
     latest: std::collections::HashMap<String, MessageEntry>,
 }
 
-static MESSAGES: Lazy<Mutex<MessageStore>> =
-    Lazy::new(|| Mutex::new(MessageStore::default()));
+static MESSAGES: Lazy<Mutex<MessageStore>> = Lazy::new(|| Mutex::new(MessageStore::default()));
 
 const MESSAGE_TTL: Duration = Duration::hours(6);
 const MESSAGE_STORE_LIMIT: usize = 8192;
@@ -268,11 +269,21 @@ pub fn user_message_id(headers: &HeaderMap, body: &JMap, session: &str) -> Strin
         let id = ascending_id("msg", now);
         let entry = MessageEntry { id, seen: now };
         if !turn.is_empty() {
-            store.turns.insert(key, MessageEntry { id: entry.id.clone(), seen: now });
+            store.turns.insert(
+                key,
+                MessageEntry {
+                    id: entry.id.clone(),
+                    seen: now,
+                },
+            );
         }
-        store
-            .latest
-            .insert(session.to_string(), MessageEntry { id: entry.id.clone(), seen: now });
+        store.latest.insert(
+            session.to_string(),
+            MessageEntry {
+                id: entry.id.clone(),
+                seen: now,
+            },
+        );
         if store.turns.len() > MESSAGE_STORE_LIMIT || store.latest.len() > MESSAGE_STORE_LIMIT {
             prune_messages(&mut store, now);
         }
@@ -285,9 +296,13 @@ pub fn user_message_id(headers: &HeaderMap, body: &JMap, session: &str) -> Strin
     } {
         entry.seen = now;
         let id = entry.id.clone();
-        store
-            .latest
-            .insert(session.to_string(), MessageEntry { id: id.clone(), seen: now });
+        store.latest.insert(
+            session.to_string(),
+            MessageEntry {
+                id: id.clone(),
+                seen: now,
+            },
+        );
         return id;
     }
     String::new()

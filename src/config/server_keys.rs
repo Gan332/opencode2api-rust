@@ -7,7 +7,11 @@ pub struct ServerKeyMetadata {
     pub name: String,
     #[serde(skip_serializing_if = "is_false")]
     pub disabled: bool,
-    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub created_at: Option<OffsetDateTime>,
 }
 

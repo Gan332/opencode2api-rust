@@ -101,8 +101,7 @@ impl PricingRegistry {
             format!("{config_path}.models.dev.json")
         };
         let direct = Arc::new(
-            Transport::new(crate::httpx::TransportOptions::default())
-                .expect("default transport"),
+            Transport::new(crate::httpx::TransportOptions::default()).expect("default transport"),
         );
         let store = Self {
             state: RwLock::new(PricingState {
@@ -166,7 +165,11 @@ impl PricingRegistry {
                 Err(error) => last_error = Some(error),
             }
         }
-        Err(self.record_error(last_error.unwrap_or_else(|| anyhow!("no HTTP client available for OpenCode metadata refresh"))))
+        Err(self.record_error(
+            last_error.unwrap_or_else(|| {
+                anyhow!("no HTTP client available for OpenCode metadata refresh")
+            }),
+        ))
     }
 
     async fn fetch(&self, client: &Transport) -> Result<Vec<u8>> {
@@ -200,7 +203,11 @@ impl PricingRegistry {
         let name_free = is_free_model(model);
         let fallback = |source: &str| AnonymousDecision {
             allowed: name_free,
-            source: if name_free { "name_free".into() } else { source.into() },
+            source: if name_free {
+                "name_free".into()
+            } else {
+                source.into()
+            },
             known: false,
             ..Default::default()
         };
@@ -217,9 +224,8 @@ impl PricingRegistry {
             output_cost: price.output_cost,
             ..Default::default()
         };
-        let metadata_free = !price.deprecated
-            && price.input_cost == Some(0.0)
-            && price.output_cost == Some(0.0);
+        let metadata_free =
+            !price.deprecated && price.input_cost == Some(0.0) && price.output_cost == Some(0.0);
         if name_free || metadata_free {
             decision.allowed = true;
             decision.source = match (name_free, metadata_free) {
@@ -259,8 +265,8 @@ impl PricingRegistry {
             next_refresh: state.next_refresh,
         };
         if let Some(updated) = state.updated_at {
-            snapshot.stale =
-                OffsetDateTime::now_utc() - updated > time::Duration::seconds(METADATA_REFRESH.as_secs() as i64);
+            snapshot.stale = OffsetDateTime::now_utc() - updated
+                > time::Duration::seconds(METADATA_REFRESH.as_secs() as i64);
         }
         snapshot
     }
@@ -281,7 +287,9 @@ impl PricingRegistry {
             } else {
                 METADATA_RETRY
             };
-            self.set_next_refresh(Some(OffsetDateTime::now_utc() + time::Duration::seconds(delay.as_secs() as i64)));
+            self.set_next_refresh(Some(
+                OffsetDateTime::now_utc() + time::Duration::seconds(delay.as_secs() as i64),
+            ));
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = shutdown.changed() => {
@@ -297,9 +305,8 @@ impl PricingRegistry {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         let data = std::fs::read(&self.cache_path)?;
-        let cache: ModelMetadataCache = serde_json::from_slice(&data).map_err(|error| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-        })?;
+        let cache: ModelMetadataCache = serde_json::from_slice(&data)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let Some(updated_at) = cache.updated_at else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -324,8 +331,8 @@ pub fn is_free_model(model: &str) -> bool {
 }
 
 pub fn decode_metadata(data: &[u8]) -> Result<HashMap<String, Price>> {
-    let providers: HashMap<String, Value> = serde_json::from_slice(data)
-        .context("decode OpenCode metadata")?;
+    let providers: HashMap<String, Value> =
+        serde_json::from_slice(data).context("decode OpenCode metadata")?;
     let mut keys: Vec<&String> = providers.keys().collect();
     keys.sort_by(|left, right| {
         let rank = metadata_provider_rank(left).cmp(&metadata_provider_rank(right));
@@ -340,7 +347,11 @@ pub fn decode_metadata(data: &[u8]) -> Result<HashMap<String, Price>> {
             continue;
         };
         if metadata_provider_rank(key) == 1 {
-            let identity = jsonutil::first_of(jsonutil::get_str(provider, "id"), jsonutil::get_str(provider, "name")).to_ascii_lowercase();
+            let identity = jsonutil::first_of(
+                jsonutil::get_str(provider, "id"),
+                jsonutil::get_str(provider, "name"),
+            )
+            .to_ascii_lowercase();
             if !identity.contains("opencode") {
                 continue;
             }
@@ -366,9 +377,15 @@ pub fn decode_metadata(data: &[u8]) -> Result<HashMap<String, Price>> {
                     output_cost: number_at(cost, "output"),
                     cache_read_cost: number_at(cost, "cache_read"),
                     cache_write_cost: number_at(cost, "cache_write"),
-                    context_window: limit.map(|limit| jsonutil::get_int(limit, "context")).unwrap_or(0),
-                    max_input: limit.map(|limit| jsonutil::get_int(limit, "input")).unwrap_or(0),
-                    max_output: limit.map(|limit| jsonutil::get_int(limit, "output")).unwrap_or(0),
+                    context_window: limit
+                        .map(|limit| jsonutil::get_int(limit, "context"))
+                        .unwrap_or(0),
+                    max_input: limit
+                        .map(|limit| jsonutil::get_int(limit, "input"))
+                        .unwrap_or(0),
+                    max_output: limit
+                        .map(|limit| jsonutil::get_int(limit, "output"))
+                        .unwrap_or(0),
                     deprecated: metadata_deprecated(model),
                 }
                 .normalize(),
@@ -409,12 +426,20 @@ fn metadata_deprecated(model: &serde_json::Map<String, Value>) -> bool {
     if jsonutil::get_bool(model, "deprecated") {
         return true;
     }
-    let status = jsonutil::first_of(jsonutil::get_str(model, "status"), jsonutil::get_str(model, "lifecycle")).to_ascii_lowercase();
+    let status = jsonutil::first_of(
+        jsonutil::get_str(model, "status"),
+        jsonutil::get_str(model, "lifecycle"),
+    )
+    .to_ascii_lowercase();
     if matches!(status.as_str(), "deprecated" | "retired" | "disabled") {
         return true;
     }
-    model.get("deprecated_at").is_some_and(|value| !value.is_null())
-        || model.get("retirement_date").is_some_and(|value| !value.is_null())
+    model
+        .get("deprecated_at")
+        .is_some_and(|value| !value.is_null())
+        || model
+            .get("retirement_date")
+            .is_some_and(|value| !value.is_null())
 }
 
 pub fn save_metadata_cache(path: &str, cache: &ModelMetadataCache) -> Result<()> {

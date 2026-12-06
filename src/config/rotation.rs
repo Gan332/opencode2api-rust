@@ -21,20 +21,11 @@ pub fn default_sota_order() -> Vec<String> {
     SOTA_MODELS.iter().map(|value| value.to_string()).collect()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RotationGroup {
     pub alias: String,
     pub order: Vec<String>,
-}
-
-impl Default for RotationGroup {
-    fn default() -> Self {
-        Self {
-            alias: String::new(),
-            order: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,10 +88,7 @@ pub fn validate_rotation(cfg: &RotationConfig, real_models: &[String]) -> Result
         }
         let mut seen = std::collections::HashSet::new();
         for model in &group.order {
-            if model.is_empty()
-                || !seen.insert(model.clone())
-                || is_sota(model) != (index == 0)
-            {
+            if model.is_empty() || !seen.insert(model.clone()) || is_sota(model) != (index == 0) {
                 bail!("模型顺序包含重复、空值或不属于该分组的模型");
             }
         }

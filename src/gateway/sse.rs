@@ -2,9 +2,12 @@
 //! stream continuation.
 
 use crate::gateway::first_event::{self, ByteStream};
-use crate::protocol::stream::{split_sse_frames, BridgeStreamEncoder, BridgeStreamEvent, BridgeStreamParser};
+use crate::protocol::stream::{
+    split_sse_frames, BridgeStreamEncoder, BridgeStreamEvent, BridgeStreamParser,
+};
 use crate::protocol::stream_resume::{
-    resume_text_tail, trim_resumed_overlap, ResumeAccumulator, StreamResumer, MAX_RESUME_PARTIAL_BYTES,
+    resume_text_tail, trim_resumed_overlap, ResumeAccumulator, StreamResumer,
+    MAX_RESUME_PARTIAL_BYTES,
 };
 use crate::protocol::tools::ToolRenames;
 use crate::protocol::Protocol;
@@ -41,9 +44,7 @@ pub fn transcode_response_stream(
 }
 
 async fn send_error(sender: &mpsc::Sender<Result<Bytes, Infallible>>, message: &str) {
-    let _ = sender
-        .send(Ok(Bytes::from(error_frame(message))))
-        .await;
+    let _ = sender.send(Ok(Bytes::from(error_frame(message)))).await;
 }
 
 fn accumulate(acc: &mut ResumeAccumulator, event: &BridgeStreamEvent) {
@@ -118,20 +119,13 @@ async fn run_stream(
                 break;
             }
             let mut frames_done = false;
-            loop {
-                let Some((frame, rest)) = take_frame(&buffer) else {
-                    break;
-                };
+            while let Some((frame, rest)) = take_frame(&buffer) {
                 buffer = rest;
                 for (name, data) in split_sse_frames(&frame) {
                     let events = match parser.parse(&name, &data) {
                         Ok(events) => events,
                         Err(_) => {
-                            send_error(
-                                &sender,
-                                "upstream SSE event could not be decoded",
-                            )
-                            .await;
+                            send_error(&sender, "upstream SSE event could not be decoded").await;
                             return;
                         }
                     };
@@ -156,8 +150,7 @@ async fn run_stream(
                         if event.kind == "text" && overlap_pending {
                             overlap_buffer.push_str(&event.text);
                             if overlap_buffer.chars().count() >= overlap_tail.chars().count() {
-                                let trimmed =
-                                    trim_resumed_overlap(&overlap_tail, &overlap_buffer);
+                                let trimmed = trim_resumed_overlap(&overlap_tail, &overlap_buffer);
                                 overlap_pending = false;
                                 let mut resumed = event.clone();
                                 resumed.text = trimmed;
@@ -180,8 +173,7 @@ async fn run_stream(
                             return;
                         }
                         let output = encoder.take_output();
-                        if !output.is_empty()
-                            && sender.send(Ok(Bytes::from(output))).await.is_err()
+                        if !output.is_empty() && sender.send(Ok(Bytes::from(output))).await.is_err()
                         {
                             return;
                         }
@@ -208,7 +200,6 @@ async fn run_stream(
         }
         if overlap_pending {
             let trimmed = trim_resumed_overlap(&overlap_tail, &overlap_buffer);
-            overlap_pending = false;
             if !trimmed.is_empty() {
                 let mut flushed = BridgeStreamEvent::kind("text");
                 flushed.text = trimmed;
@@ -229,19 +220,16 @@ async fn run_stream(
                 && !acc.partial_too_large
                 && (!acc.text.is_empty() || !acc.reasoning.is_empty());
             if resumable {
-                match resumer.resume_segment(&acc.text, &acc.reasoning).await {
-                    Ok(Some(segment)) => {
-                        resumes += 1;
-                        overlap_tail = resume_text_tail(&acc.text);
-                        overlap_buffer.clear();
-                        overlap_pending = !overlap_tail.is_empty();
-                        parser = BridgeStreamParser::new(from);
-                        source = Box::pin(futures_util::stream::once(async move {
-                            Ok::<Bytes, reqwest::Error>(Bytes::from(segment))
-                        }));
-                        continue 'segments;
-                    }
-                    _ => {}
+                if let Ok(Some(segment)) = resumer.resume_segment(&acc.text, &acc.reasoning).await {
+                    resumes += 1;
+                    overlap_tail = resume_text_tail(&acc.text);
+                    overlap_buffer.clear();
+                    overlap_pending = !overlap_tail.is_empty();
+                    parser = BridgeStreamParser::new(from);
+                    source = Box::pin(futures_util::stream::once(async move {
+                        Ok::<Bytes, reqwest::Error>(Bytes::from(segment))
+                    }));
+                    continue 'segments;
                 }
             }
         }

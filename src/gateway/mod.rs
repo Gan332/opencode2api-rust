@@ -2,13 +2,13 @@
 
 pub mod abuse;
 pub mod client_environment;
-pub mod continue;
+pub mod continuation;
 pub mod errors;
 pub mod first_event;
 pub mod health;
 pub mod oauth_refresh;
-pub mod pool;
 pub mod opencode_prompt;
+pub mod pool;
 pub mod probe;
 pub mod proxy_check;
 pub mod sse;
@@ -21,13 +21,13 @@ use crate::config::{self, Config, Tier};
 use crate::jsonutil::JMap;
 use crate::models::{AvailabilityRegistry, ModelCatalog, PricingRegistry, RouteDiagnostic};
 use crate::protocol::model::rename_response_model;
-use crate::protocol::response::{convert_response, rename_response_tool, response_usage};
 use crate::protocol::request::{forced_effort, prepare_request};
+use crate::protocol::response::{convert_response, rename_response_tool, response_usage};
 use crate::protocol::tools::{custom_tool_names, ToolRenames};
 use crate::protocol::{Protocol, Usage};
 use crate::rotation::{Attempt, Manager};
-use crate::telemetry::{RequestMeta, UpstreamAttempt, Metrics};
-use anyhow::{anyhow, Context, Result};
+use crate::telemetry::{Metrics, RequestMeta, UpstreamAttempt};
+use anyhow::{anyhow, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -267,7 +267,10 @@ impl RuntimeController {
         availability: Option<Arc<AvailabilityRegistry>>,
         warp: Option<Arc<crate::warp::Pool>>,
     ) -> Result<Gateway> {
-        let catalog = ModelCatalog::new(cfg.prefer, cfg.models.protocols.clone().into_iter().collect());
+        let catalog = ModelCatalog::new(
+            cfg.prefer,
+            cfg.models.protocols.clone().into_iter().collect(),
+        );
         catalog.set_refresh_interval(Duration::from_secs(cfg.models.refresh_seconds.max(1) as u64));
         catalog.set_free_only(cfg.models.free_only);
         let mut seeds: BTreeSet<String> = cfg.models.protocols.keys().cloned().collect();
@@ -277,14 +280,14 @@ impl RuntimeController {
         }
         let seed: Vec<String> = seeds.into_iter().collect();
         catalog.replace(seed.clone(), seed);
-        let attempt_timeout = cfg.performance.attempt_timeout(Duration::from_secs(
-            cfg.retry.timeout_seconds.max(1) as u64,
-        ));
+        let attempt_timeout = cfg
+            .performance
+            .attempt_timeout(Duration::from_secs(cfg.retry.timeout_seconds.max(1) as u64));
         let transports = pool::ProxyTransports::from_config(cfg);
         let anonymous = pool::AnonymousNodes::new(
             cfg.anonymous,
             &transports,
-            Duration::from_secs(cfg.retry.cooldown_seconds.max(1) as u64),
+            Duration::from_secs(cfg.performance.failure_cooldown_seconds.max(1) as u64),
             pool::AnonymousBackoff::default(),
         );
         let client = reqwest::Client::builder()
@@ -358,8 +361,7 @@ impl RuntimeController {
         if !gateway.catalog.is_free_model(model) {
             return Err(anyhow!("unknown free model"));
         }
-        self.availability
-            .restore(model, OffsetDateTime::now_utc())
+        self.availability.restore(model, OffsetDateTime::now_utc())
     }
 
     pub fn set_manual_model(&self, model: &str, manual: bool) -> Result<()> {
@@ -384,7 +386,11 @@ impl RuntimeController {
             if item.manual {
                 continue;
             }
-            if item.next_check.map(|next| OffsetDateTime::now_utc() < next).unwrap_or(false) {
+            if item
+                .next_check
+                .map(|next| OffsetDateTime::now_utc() < next)
+                .unwrap_or(false)
+            {
                 continue;
             }
             let result = probe::probe_free_model(&gateway, &item.model).await;
@@ -440,7 +446,9 @@ impl RuntimeController {
             warp,
         )?;
         gateway.catalog.set_pricing_store(self.pricing.clone());
-        gateway.catalog.set_availability_store(self.availability.clone());
+        gateway
+            .catalog
+            .set_availability_store(self.availability.clone());
         let cache_path = crate::models::cache::catalog_cache_path(&self.path);
         gateway.catalog.set_cache_path(&cache_path);
         let _ = gateway.catalog.load_cache(&cache_path);
@@ -644,13 +652,26 @@ impl RuntimeController {
     }
 }
 
-fn authorize(gateway: &Gateway, headers: &HeaderMap, protocol: Protocol) -> Result<String, Response> {
+fn authorize(
+    gateway: &Gateway,
+    headers: &HeaderMap,
+    protocol: Protocol,
+) -> Result<String, Response> {
     let mut candidates = Vec::new();
-    if let Some(value) = headers.get("x-api-key").and_then(|value| value.to_str().ok()) {
+    if let Some(value) = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+    {
         candidates.push(value.trim().to_string());
     }
-    if let Some(value) = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) {
-        if let Some(token) = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")) {
+    if let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some(token) = value
+            .strip_prefix("Bearer ")
+            .or_else(|| value.strip_prefix("bearer "))
+        {
             candidates.push(token.trim().to_string());
         }
     }
@@ -693,7 +714,11 @@ async fn handle_health(State(state): State<RuntimeState>) -> Response {
 
 async fn handle_models(State(state): State<RuntimeState>, headers: HeaderMap) -> Response {
     let Some(gateway) = state.gateway() else {
-        return errors::json_response(StatusCode::SERVICE_UNAVAILABLE, &json!({"error": "runtime is not ready"}), "");
+        return errors::json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"error": "runtime is not ready"}),
+            "",
+        );
     };
     if let Err(response) = authorize(&gateway, &headers, Protocol::Chat) {
         return response;
@@ -816,8 +841,18 @@ async fn handle_inference(
         rotation_token = Some(token);
     }
     let started = Instant::now();
-    let mut request_ids = crate::identity::derive_request_ids(&headers, &payload, "gateway").request;
-    let result = attempt_with_retries(&gateway, &headers, &mut payload, external, &model, &mut alias, &mut request_ids).await;
+    let mut request_ids =
+        crate::identity::derive_request_ids(&headers, &payload, "gateway").request;
+    let result = attempt_with_retries(
+        &gateway,
+        &headers,
+        &mut payload,
+        external,
+        &model,
+        &mut alias,
+        &mut request_ids,
+    )
+    .await;
     let success = result
         .as_ref()
         .map(|result| result.status.is_success())
@@ -836,7 +871,11 @@ async fn handle_inference(
         alias: alias.clone(),
         model: model.clone(),
         number: 1,
-        outcome: if success { "success".into() } else { "error".into() },
+        outcome: if success {
+            "success".into()
+        } else {
+            "error".into()
+        },
         ..Default::default()
     });
     let duration = started.elapsed();
@@ -848,7 +887,15 @@ async fn handle_inference(
         ..Default::default()
     };
     match result {
-        Ok(AttemptResult { response, status, target, usage, reported, outcome, .. }) => {
+        Ok(AttemptResult {
+            response,
+            status,
+            target,
+            usage,
+            reported,
+            outcome,
+            ..
+        }) => {
             meta.tier = target.tier.as_str().to_string();
             meta.protocol = target.protocol;
             meta.usage = usage;
@@ -858,7 +905,9 @@ async fn handle_inference(
             meta.anonymous = target.anonymous;
             meta.key_id = config::key_display_id(&target.key);
             let endpoint = external.path();
-            gateway.monitor.record(endpoint, status.as_u16(), duration, &meta);
+            gateway
+                .monitor
+                .record(endpoint, status.as_u16(), duration, &meta);
             gateway.monitor.record_attempt(UpstreamAttempt {
                 time: OffsetDateTime::now_utc(),
                 request_id: request_ids,
@@ -892,6 +941,7 @@ async fn handle_inference(
     }
 }
 
+#[allow(clippy::ptr_arg)]
 async fn attempt_with_retries(
     gateway: &Gateway,
     headers: &HeaderMap,
@@ -905,7 +955,11 @@ async fn attempt_with_retries(
     let mut last_result: Option<AttemptResult> = None;
     let mut last_error: Option<anyhow::Error> = None;
     for number in 1..=limit {
-        match attempt(gateway, headers, payload, external, model, alias, request_id).await {
+        match attempt(
+            gateway, headers, payload, external, model, alias, request_id,
+        )
+        .await
+        {
             Ok(result) => {
                 let retryable = result.retryable;
                 if retryable && number < limit {
@@ -938,9 +992,11 @@ struct AttemptResult {
     reported: bool,
     outcome: String,
     retryable: bool,
+    #[allow(dead_code)]
     lease: Option<crate::warp::Lease>,
 }
 
+#[allow(clippy::ptr_arg)]
 async fn attempt(
     gateway: &Gateway,
     headers: &HeaderMap,
@@ -953,13 +1009,19 @@ async fn attempt(
     let cfg = &gateway.cfg;
     let mut target = resolve_target(gateway, model, external)?;
     target.public_model = alias.clone();
-    if let Some(effort) = cfg.reasoning.effort_by_model.get(model).cloned().or_else(|| {
-        if cfg.reasoning.effort.is_empty() {
-            None
-        } else {
-            Some(cfg.reasoning.effort.clone())
-        }
-    }) {
+    if let Some(effort) = cfg
+        .reasoning
+        .effort_by_model
+        .get(model)
+        .cloned()
+        .or_else(|| {
+            if cfg.reasoning.effort.is_empty() {
+                None
+            } else {
+                Some(cfg.reasoning.effort.clone())
+            }
+        })
+    {
         forced_effort(external, payload, &effort);
     }
     payload.insert("model".into(), Value::String(target.model.clone()));
@@ -1036,8 +1098,8 @@ async fn attempt(
             return Err(error.into());
         }
     };
-    let status = StatusCode::from_u16(upstream.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let upstream_headers = upstream.headers().clone();
     if !status.is_success() {
         let body = upstream.bytes().await.unwrap_or_default().to_vec();
@@ -1058,8 +1120,7 @@ async fn attempt(
         if title_request && status == StatusCode::TOO_MANY_REQUESTS {
             let generated = title::synthesize_title(payload);
             let stream = crate::jsonutil::get_bool(payload, "stream");
-            let output =
-                title::synthesize_title_response(&target.public_model, &generated, stream);
+            let output = title::synthesize_title_response(&target.public_model, &generated, stream);
             gateway.observe(model, true, StatusCode::OK, "");
             let response = errors::copy_upstream_response(
                 StatusCode::OK,
@@ -1105,9 +1166,8 @@ async fn attempt(
         gateway.anonymous.mark_success(node);
     }
     if stream {
-        let first_event_timeout = Duration::from_secs(
-            cfg.performance.first_event_timeout_seconds.max(0) as u64,
-        );
+        let first_event_timeout =
+            Duration::from_secs(cfg.performance.first_event_timeout_seconds.max(0) as u64);
         let resumer: Option<Arc<dyn crate::protocol::stream_resume::StreamResumer>> =
             if cfg.retry.stream_resume_enabled
                 && cfg.retry.stream_resume_max_attempts > 0
@@ -1116,12 +1176,12 @@ async fn attempt(
                 && target.protocol == Protocol::Chat
                 && external == Protocol::Chat
             {
-                Some(Arc::new(continue::GatewayStreamResumer::new(
+                Some(Arc::new(continuation::GatewayStreamResumer::new(
                     client.clone(),
                     target.clone(),
                     headers.clone(),
                     body.clone(),
-                    continue::resolve_continuation_timeout(cfg.retry.stream_resume_timeout),
+                    continuation::resolve_continuation_timeout(cfg.retry.stream_resume_timeout),
                 )))
             } else {
                 None
@@ -1146,10 +1206,9 @@ async fn attempt(
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        response.headers_mut().insert(
-            "x-accel-buffering",
-            HeaderValue::from_static("no"),
-        );
+        response
+            .headers_mut()
+            .insert("x-accel-buffering", HeaderValue::from_static("no"));
         if let Ok(value) = HeaderValue::from_str(request_id) {
             if !request_id.is_empty() {
                 response.headers_mut().insert("x-request-id", value);
@@ -1243,10 +1302,12 @@ fn shape_free_tier_body(
         }
         renames = Some(shaped.renames);
     }
-    if !v1 && protocol == Protocol::Chat {
-        if !payload.contains_key("max_completion_tokens") && !payload.contains_key("max_tokens") {
-            payload.insert("max_completion_tokens".into(), Value::from(32000));
-        }
+    if !v1
+        && protocol == Protocol::Chat
+        && !payload.contains_key("max_completion_tokens")
+        && !payload.contains_key("max_tokens")
+    {
+        payload.insert("max_completion_tokens".into(), Value::from(32000));
     }
     renames
 }
@@ -1270,7 +1331,8 @@ fn resolve_target(gateway: &Gateway, model: &str, external: Protocol) -> Result<
     let has_zen = !cfg.zen_keys.is_empty() || cfg.zen_oauth.is_some();
     let has_go = !cfg.go_keys.is_empty() || cfg.go_oauth.is_some();
     if let Ok(route) = gateway.catalog.route(model, has_zen, has_go, cfg.anonymous) {
-        let mut target = upstream::target_for(cfg, model, route.protocol, route.tier, route.anonymous);
+        let mut target =
+            upstream::target_for(cfg, model, route.protocol, route.tier, route.anonymous);
         target.public_model = model.to_string();
         return Ok(target);
     }
@@ -1282,9 +1344,7 @@ fn resolve_target(gateway: &Gateway, model: &str, external: Protocol) -> Result<
         .unwrap_or(external);
     let tier = if has_go {
         Tier::Go
-    } else if has_zen {
-        Tier::Zen
-    } else if cfg.anonymous {
+    } else if has_zen || cfg.anonymous {
         Tier::Zen
     } else {
         return Err(anyhow!("no upstream key is configured for model {model:?}"));

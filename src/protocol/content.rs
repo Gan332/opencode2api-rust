@@ -3,13 +3,13 @@
 use crate::identity;
 use crate::jsonutil::{self, JMap};
 use crate::protocol::bridge::{
-    as_slice, first_non_null, int_at, map_at, obj, slice_at, string_at, string_of, BridgeBlock,
-    BridgeToolChoice,
+    as_slice, map_at, string_at, string_of, BridgeBlock, BridgeToolChoice,
+};
+pub use crate::protocol::bridge::{
+    bridge_blocks_text, chat_response_format, responses_text_format,
 };
 use anyhow::{bail, Result};
 use serde_json::Value;
-pub use crate::protocol::bridge::{bridge_blocks_text, chat_response_format, responses_text_format};
-
 
 /// Decodes Chat or Responses content into bridge blocks.
 pub fn decode_openai_blocks_checked(value: &Value) -> Result<Vec<BridgeBlock>> {
@@ -55,7 +55,9 @@ pub fn decode_openai_blocks_checked(value: &Value) -> Result<Vec<BridgeBlock>> {
                         let file_id = jsonutil::first_string(&[
                             string_of(raw, "file_id"),
                             file.map(|map| {
-                                map.get("file_id").and_then(Value::as_str).unwrap_or_default()
+                                map.get("file_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
                             })
                             .unwrap_or_default()
                             .to_string(),
@@ -63,7 +65,9 @@ pub fn decode_openai_blocks_checked(value: &Value) -> Result<Vec<BridgeBlock>> {
                         let filename = jsonutil::first_string(&[
                             string_of(raw, "filename"),
                             file.map(|map| {
-                                map.get("filename").and_then(Value::as_str).unwrap_or_default()
+                                map.get("filename")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
                             })
                             .unwrap_or_default()
                             .to_string(),
@@ -71,7 +75,9 @@ pub fn decode_openai_blocks_checked(value: &Value) -> Result<Vec<BridgeBlock>> {
                         let media_type = jsonutil::first_string(&[
                             string_of(raw, "media_type"),
                             file.map(|map| {
-                                map.get("media_type").and_then(Value::as_str).unwrap_or_default()
+                                map.get("media_type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
                             })
                             .unwrap_or_default()
                             .to_string(),
@@ -79,7 +85,9 @@ pub fn decode_openai_blocks_checked(value: &Value) -> Result<Vec<BridgeBlock>> {
                         let data = jsonutil::first_string(&[
                             string_of(raw, "file_data"),
                             file.map(|map| {
-                                map.get("file_data").and_then(Value::as_str).unwrap_or_default()
+                                map.get("file_data")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
                             })
                             .unwrap_or_default()
                             .to_string(),
@@ -255,7 +263,11 @@ pub fn decode_chat_reasoning(message: &Value) -> Vec<BridgeBlock> {
 /// Folds a Responses reasoning item into one block.
 pub fn decode_responses_reasoning(item: &Value) -> Vec<BridgeBlock> {
     let mut text = String::new();
-    for raw in as_slice(item.as_object().and_then(|map| map.get("summary")).unwrap_or(&Value::Null)) {
+    for raw in as_slice(
+        item.as_object()
+            .and_then(|map| map.get("summary"))
+            .unwrap_or(&Value::Null),
+    ) {
         text.push_str(&string_of(&raw, "text"));
     }
     if let Some(content) = item.as_object().and_then(|map| map.get("content")) {
@@ -304,7 +316,10 @@ pub fn encode_responses_reasoning(block: &BridgeBlock, completed: bool) -> Value
     item.insert("type".into(), Value::String("reasoning".into()));
     item.insert("summary".into(), Value::Array(summary));
     if !block.encrypted.is_empty() {
-        item.insert("encrypted_content".into(), Value::String(block.encrypted.clone()));
+        item.insert(
+            "encrypted_content".into(),
+            Value::String(block.encrypted.clone()),
+        );
     }
     if completed {
         item.insert("status".into(), Value::String("completed".into()));
@@ -406,7 +421,10 @@ pub fn encode_anthropic_blocks(blocks: &[BridgeBlock]) -> Vec<Value> {
                         serde_json::to_string(&block.url).unwrap_or_else(|_| "\"\"".into())
                     )))
                 } else if !block.data.is_empty() {
-                    let media = jsonutil::first_string(&[block.media_type.clone(), "application/octet-stream".into()]);
+                    let media = jsonutil::first_string(&[
+                        block.media_type.clone(),
+                        "application/octet-stream".into(),
+                    ]);
                     Some(jsonutil::parse_json_or_string(&format!(
                         "{{\"type\":\"base64\",\"media_type\":{},\"data\":{}}}",
                         serde_json::to_string(&media).unwrap_or_else(|_| "\"\"".into()),
@@ -629,11 +647,13 @@ pub fn custom_tool_call_arguments(input: &Value) -> String {
     .unwrap_or_else(|_| "{}".into())
 }
 
-pub fn append_bridge_block(messages: &mut Vec<crate::protocol::bridge::BridgeMessage>, role: &str, blocks: Vec<BridgeBlock>) {
+pub fn append_bridge_block(
+    messages: &mut Vec<crate::protocol::bridge::BridgeMessage>,
+    role: &str,
+    blocks: Vec<BridgeBlock>,
+) {
     if let Some(last) = messages.last_mut() {
-        if last.role == role
-            && (role == "assistant" || bridge_blocks_only_tools(&last.blocks))
-        {
+        if last.role == role && (role == "assistant" || bridge_blocks_only_tools(&last.blocks)) {
             last.blocks.extend(blocks);
             return;
         }

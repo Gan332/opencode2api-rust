@@ -1,6 +1,6 @@
 //! Argon2id password hashing in the `$argon2id$v=19$...` form.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use rand::RngCore;
@@ -17,10 +17,13 @@ pub fn hash_password(password: &str) -> Result<String> {
     }
     let mut salt = [0u8; SALT_LENGTH];
     rand::rngs::OsRng.fill_bytes(&mut salt);
-    let params = Params::new(MEMORY, ITERATIONS, PARALLELISM, Some(KEY_LENGTH))?;
+    let params = Params::new(MEMORY, ITERATIONS, PARALLELISM, Some(KEY_LENGTH))
+        .map_err(|error| anyhow!("invalid argon2 parameters: {error}"))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut hash = [0u8; KEY_LENGTH];
-    argon.hash_password_into(password.as_bytes(), &salt, &mut hash)?;
+    argon
+        .hash_password_into(password.as_bytes(), &salt, &mut hash)
+        .map_err(|error| anyhow!("argon2 hashing failed: {error}"))?;
     Ok(format!(
         "$argon2id$v=19$m={MEMORY},t={ITERATIONS},p={PARALLELISM}${}${}",
         STANDARD_NO_PAD.encode(salt),

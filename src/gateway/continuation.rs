@@ -42,7 +42,9 @@ pub fn build_continuation_body(original: &[u8], partial: &str, reasoning: &str) 
         }
     }
     if payload.contains_key("input") {
-        return Err(anyhow!("stream continuation cannot replay a non-Chat request"));
+        return Err(anyhow!(
+            "stream continuation cannot replay a non-Chat request"
+        ));
     }
     let messages = payload
         .get("messages")
@@ -134,12 +136,12 @@ impl StreamResumer for GatewayStreamResumer {
         if !content_type.contains("text/event-stream") {
             return Ok(None);
         }
-        let collected = match tokio::time::timeout(self.continuation_timeout, response.bytes()).await
-        {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => return Err(anyhow::Error::new(error)),
-            Err(_) => return Ok(None),
-        };
+        let collected =
+            match tokio::time::timeout(self.continuation_timeout, response.bytes()).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => return Err(anyhow::Error::new(error)),
+                Err(_) => return Ok(None),
+            };
         if collected.is_empty() {
             return Ok(None);
         }

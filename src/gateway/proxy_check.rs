@@ -78,7 +78,7 @@ impl RuntimeController {
         let user_agent = if upstream::is_v1_upstream(&cfg.upstream.zen) {
             "opencode/1.19.3".to_string()
         } else {
-            httpx::v2_user_agent()
+            crate::httpx::v2_user_agent()
         };
         let request = client
             .get(target)

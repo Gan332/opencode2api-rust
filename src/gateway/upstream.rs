@@ -37,12 +37,18 @@ pub fn select_key(cfg: &Config, tier: Tier) -> (String, String) {
     match tier {
         Tier::Zen => {
             if let Some(connection) = cfg.zen_oauth.as_ref() {
-                return (connection.credential.access_token.clone(), "oauth".to_string());
+                return (
+                    connection.credential.access_token.clone(),
+                    "oauth".to_string(),
+                );
             }
         }
         Tier::Go => {
             if let Some(connection) = cfg.go_oauth.as_ref() {
-                return (connection.credential.access_token.clone(), "oauth".to_string());
+                return (
+                    connection.credential.access_token.clone(),
+                    "oauth".to_string(),
+                );
             }
         }
     }

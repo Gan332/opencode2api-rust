@@ -98,7 +98,8 @@ async fn serve(args: &Args) -> Result<()> {
     if let Err(error) = log_file.apply(&cfg.log_file_path(&args.config)) {
         tracing::warn!(%error, "log file could not be opened; console logging continues");
     }
-    let manager = Arc::new(RuntimeController::new(&args.config, cfg.clone(), monitor.clone()).await?);
+    let manager =
+        Arc::new(RuntimeController::new(&args.config, cfg.clone(), monitor.clone()).await?);
     let refresh = tokio::spawn({
         let manager = manager.clone();
         async move {

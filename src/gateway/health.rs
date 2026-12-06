@@ -6,10 +6,9 @@ pub fn health_payload(gateway: &Gateway) -> (StatusCode, Value) {
     let cfg = &gateway.cfg;
     let has_zen = !cfg.zen_keys.is_empty() || cfg.zen_oauth.is_some();
     let has_go = !cfg.go_keys.is_empty() || cfg.go_oauth.is_some();
-    let (routes, snapshot) =
-        gateway
-            .catalog
-            .available_models(has_zen, has_go, cfg.anonymous);
+    let (routes, snapshot) = gateway
+        .catalog
+        .available_models(has_zen, has_go, cfg.anonymous);
     let zen_keys = if cfg.zen_oauth.is_some() {
         1
     } else {
@@ -26,10 +25,20 @@ pub fn health_payload(gateway: &Gateway) -> (StatusCode, Value) {
     let stale_after = (cfg.models.refresh_seconds.max(1) * 2).max(60);
     let now = OffsetDateTime::now_utc();
     let mut issues: Vec<String> = Vec::new();
-    if cfg.go_oauth.as_ref().map(|c| c.needs_login).unwrap_or(false) {
+    if cfg
+        .go_oauth
+        .as_ref()
+        .map(|c| c.needs_login)
+        .unwrap_or(false)
+    {
         issues.push("go_oauth_authorization_required".into());
     }
-    if cfg.zen_oauth.as_ref().map(|c| c.needs_login).unwrap_or(false) {
+    if cfg
+        .zen_oauth
+        .as_ref()
+        .map(|c| c.needs_login)
+        .unwrap_or(false)
+    {
         issues.push("zen_oauth_authorization_required".into());
     }
     let mut model_status = "ready".to_string();
@@ -46,9 +55,7 @@ pub fn health_payload(gateway: &Gateway) -> (StatusCode, Value) {
             if snapshot.exposed == 0 {
                 model_status = "empty".into();
                 issues.push("model_catalog_empty".into());
-            } else if snapshot.stale
-                || (now - updated).whole_seconds() > stale_after
-            {
+            } else if snapshot.stale || (now - updated).whole_seconds() > stale_after {
                 model_status = "stale".into();
                 issues.push("model_catalog_stale".into());
             }
@@ -62,16 +69,14 @@ pub fn health_payload(gateway: &Gateway) -> (StatusCode, Value) {
     if warp_blocking {
         issues.push("warp_unavailable".into());
     }
-    let proxy_blocking = proxy_healthy == 0
-        && (!cfg.warp.enabled || go_keys > 0 || cfg.zen_oauth.is_some());
+    let proxy_blocking =
+        proxy_healthy == 0 && (!cfg.warp.enabled || go_keys > 0 || cfg.zen_oauth.is_some());
     if proxy_healthy == 0 {
         issues.push("no_healthy_proxies".into());
     }
     let mut status = if issues.is_empty() { "ok" } else { "degraded" };
-    let blocking = model_status == "pending"
-        || model_status == "empty"
-        || warp_blocking
-        || proxy_blocking;
+    let blocking =
+        model_status == "pending" || model_status == "empty" || warp_blocking || proxy_blocking;
     let mut code = StatusCode::OK;
     if blocking {
         code = StatusCode::SERVICE_UNAVAILABLE;
@@ -149,11 +154,7 @@ pub fn models_payload(gateway: &Gateway) -> Value {
         let endpoints = if route.protocol == Protocol::SystemOne {
             json!(["/v1/systemone"])
         } else {
-            json!([
-                "/v1/chat/completions",
-                "/v1/responses",
-                "/v1/messages"
-            ])
+            json!(["/v1/chat/completions", "/v1/responses", "/v1/messages"])
         };
         let mut entry = json!({
             "id": route.id,
@@ -190,10 +191,7 @@ pub fn models_payload(gateway: &Gateway) -> Value {
             );
             let forced = cfg.forced_effort(&route.id);
             if !forced.is_empty() && forced != "auto" && forced != "none" {
-                object.insert(
-                    "default_reasoning_effort".into(),
-                    Value::String(forced),
-                );
+                object.insert("default_reasoning_effort".into(), Value::String(forced));
             }
         }
         if let Some(cost) = metadata.cost.as_ref() {

@@ -10,7 +10,10 @@ pub fn mask_value(value: &str) -> String {
     if chars.len() <= 5 {
         return "••••".to_string();
     }
-    format!("••••{}", chars[chars.len() - 5..].iter().collect::<String>())
+    format!(
+        "••••{}",
+        chars[chars.len() - 5..].iter().collect::<String>()
+    )
 }
 
 pub fn fingerprint(value: &str) -> String {
@@ -42,7 +45,10 @@ impl Redactor {
         values.extend(cfg.server_keys.iter().cloned());
         values.extend(cfg.zen_keys.iter().cloned());
         values.extend(cfg.go_keys.iter().cloned());
-        for connection in [cfg.go_oauth.as_ref(), cfg.zen_oauth.as_ref()].into_iter().flatten() {
+        for connection in [cfg.go_oauth.as_ref(), cfg.zen_oauth.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             values.push(connection.credential.access_token.clone());
             values.push(connection.credential.refresh_token.clone());
             values.push(connection.credential.organization_id.clone());
@@ -53,11 +59,7 @@ impl Redactor {
         if !cfg.webui.password.is_empty() {
             values.push(cfg.webui.password.clone());
         }
-        for value in [
-            &cfg.upstream.zen,
-            &cfg.upstream.go,
-            &cfg.upstream.anonymous,
-        ] {
+        for value in [&cfg.upstream.zen, &cfg.upstream.go, &cfg.upstream.anonymous] {
             if let Ok(parsed) = Url::parse(value) {
                 if !parsed.username().is_empty() || parsed.password().is_some() {
                     values.push(value.clone());

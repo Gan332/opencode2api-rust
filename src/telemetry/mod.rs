@@ -64,7 +64,11 @@ impl TokenCounts {
 }
 
 fn positive(value: i64) -> u64 {
-    if value > 0 { value as u64 } else { 0 }
+    if value > 0 {
+        value as u64
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -279,7 +283,8 @@ impl Metrics {
     }
 
     pub fn record(&self, endpoint: &str, status: u16, duration: Duration, meta: &RequestMeta) {
-        let success = status < 400 && meta.outcome != "upstream_error" && meta.outcome != "stream_error";
+        let success =
+            status < 400 && meta.outcome != "upstream_error" && meta.outcome != "stream_error";
         self.total.fetch_add(1, Ordering::Relaxed);
         if success {
             self.success.fetch_add(1, Ordering::Relaxed);
@@ -291,7 +296,9 @@ impl Metrics {
         let mut inner = self.inner.lock();
         let bucket_index = (minute.rem_euclid(60)) as usize;
         {
-            let MetricsInner { lifetime, buckets, .. } = &mut *inner;
+            let MetricsInner {
+                lifetime, buckets, ..
+            } = &mut *inner;
             let bucket = &mut buckets[bucket_index];
             if bucket.minute != minute {
                 *bucket = MetricBucket::default();
@@ -307,13 +314,25 @@ impl Metrics {
                 usage.reported += 1;
                 usage.tokens.add(meta.usage);
                 if !meta.model.is_empty() {
-                    usage.models.entry(meta.model.clone()).or_default().add(meta.usage);
+                    usage
+                        .models
+                        .entry(meta.model.clone())
+                        .or_default()
+                        .add(meta.usage);
                 }
                 if !meta.tier.is_empty() {
-                    usage.tiers.entry(meta.tier.clone()).or_default().add(meta.usage);
+                    usage
+                        .tiers
+                        .entry(meta.tier.clone())
+                        .or_default()
+                        .add(meta.usage);
                 }
                 if !meta.session.is_empty() {
-                    usage.sessions.entry(meta.session.clone()).or_default().add(meta.usage);
+                    usage
+                        .sessions
+                        .entry(meta.session.clone())
+                        .or_default()
+                        .add(meta.usage);
                 }
                 let key = if meta.server_key_id.is_empty() {
                     "unknown".to_string()
@@ -421,7 +440,12 @@ impl Metrics {
         }
     }
 
-    pub fn server_key_usage(&self) -> (BTreeMap<String, ServerKeyUsage>, BTreeMap<String, ServerKeyUsage>) {
+    pub fn server_key_usage(
+        &self,
+    ) -> (
+        BTreeMap<String, ServerKeyUsage>,
+        BTreeMap<String, ServerKeyUsage>,
+    ) {
         let inner = self.inner.lock();
         (inner.lifetime_usage.server_keys.clone(), BTreeMap::new())
     }
@@ -517,11 +541,19 @@ fn trim<T>(items: &mut Vec<T>, limit: usize) {
 }
 
 fn average(total: u64, count: u64) -> f64 {
-    if count == 0 { 0.0 } else { total as f64 / count as f64 }
+    if count == 0 {
+        0.0
+    } else {
+        total as f64 / count as f64
+    }
 }
 
 fn rate(part: u64, total: u64) -> f64 {
-    if total == 0 { 0.0 } else { part as f64 / total as f64 }
+    if total == 0 {
+        0.0
+    } else {
+        part as f64 / total as f64
+    }
 }
 
 fn percentile(histogram: &[u64; 11], total: u64, percentile: f64) -> u64 {
@@ -530,7 +562,19 @@ fn percentile(histogram: &[u64; 11], total: u64, percentile: f64) -> u64 {
     }
     let target = (total as f64 * percentile).ceil() as u64;
     let mut seen = 0u64;
-    let bounds = [50u64, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, u64::MAX];
+    let bounds = [
+        50u64,
+        100,
+        250,
+        500,
+        1000,
+        2500,
+        5000,
+        10000,
+        30000,
+        60000,
+        u64::MAX,
+    ];
     for (index, count) in histogram.iter().enumerate() {
         seen += count;
         if seen >= target {
@@ -564,7 +608,7 @@ pub fn log_hub(capacity: usize) -> Arc<LogBroker> {
 
 impl LogBroker {
     pub fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1) as usize;
+        let capacity = capacity.max(1);
         let (sender, _) = broadcast::channel(capacity.min(8192));
         Self {
             capacity,
@@ -695,7 +739,8 @@ impl LogFile {
             return;
         };
         let _ = writeln!(handle, "{line}");
-        self.size.fetch_add(line.len() as u64 + 1, Ordering::Relaxed);
+        self.size
+            .fetch_add(line.len() as u64 + 1, Ordering::Relaxed);
     }
 }
 
@@ -713,7 +758,9 @@ fn open_log_file(path: &Path) -> anyhow::Result<(File, u64)> {
 fn rotate(path: &Path) -> anyhow::Result<()> {
     let backup = path.with_extension(format!(
         "{}.1",
-        path.extension().and_then(|value| value.to_str()).unwrap_or("log")
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("log")
     ));
     if path.exists() {
         let _ = std::fs::rename(path, backup);
@@ -735,7 +782,10 @@ pub fn init_logging(level: &str, redactor: Arc<Redactor>) -> anyhow::Result<()> 
     let filter = tracing_subscriber::EnvFilter::try_new(set_log_level(level))
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = redactor;
-    tracing_subscriber::fmt().with_env_filter(filter).try_init().ok();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .try_init()
+        .ok();
     Ok(())
 }
 
@@ -746,7 +796,9 @@ pub fn recover_message(error: &str) -> String {
 pub fn log_file_path(config_path: &str, logging: &crate::config::LoggingConfig) -> String {
     let _ = logging;
     let path = Path::new(config_path);
-    path.with_file_name("opencode2api.log").display().to_string()
+    path.with_file_name("opencode2api.log")
+        .display()
+        .to_string()
 }
 
 pub fn now_unix() -> u64 {

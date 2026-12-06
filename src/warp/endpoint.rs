@@ -33,6 +33,7 @@ struct Memory {
 
 static MEMORY: Lazy<Mutex<Memory>> = Lazy::new(|| Mutex::new(Memory::default()));
 static STATE_FILE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+#[allow(clippy::type_complexity)]
 static DNS_CACHE: Lazy<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -88,10 +89,9 @@ fn load_memory() {
         if memory.dead.len() >= MAX_DEAD_ENDPOINT_BLOCKS {
             break;
         }
-        if let Ok(when) = time::OffsetDateTime::parse(
-            &until,
-            &time::format_description::well_known::Rfc3339,
-        ) {
+        if let Ok(when) =
+            time::OffsetDateTime::parse(&until, &time::format_description::well_known::Rfc3339)
+        {
             let now_time = time::OffsetDateTime::now_utc();
             if when > now_time {
                 let left = (when - now_time).unsigned_abs();
@@ -199,8 +199,12 @@ pub fn forget_block(block: &str) {
     if memory.last_good == block {
         memory.last_good.clear();
     }
-    memory.good.retain(|endpoint| endpoint_block(endpoint) != block);
-    memory.dead.insert(block.to_string(), Instant::now() + ENDPOINT_DEAD_TTL);
+    memory
+        .good
+        .retain(|endpoint| endpoint_block(endpoint) != block);
+    memory
+        .dead
+        .insert(block.to_string(), Instant::now() + ENDPOINT_DEAD_TTL);
     persist_locked(&memory);
 }
 
@@ -377,13 +381,21 @@ pub fn normalize_endpoint(endpoint: &str) -> Result<String> {
         if let Some(end) = rest.find(']') {
             let host = &rest[..end];
             let port = rest[end + 1..].trim_start_matches(':');
-            let port = if port.is_empty() || port == "0" { "2408" } else { port };
+            let port = if port.is_empty() || port == "0" {
+                "2408"
+            } else {
+                port
+            };
             return Ok(format!("[{host}]:{port}"));
         }
     }
     if let Some((host, port)) = with_port.rsplit_once(':') {
         if !host.is_empty() && !host.contains(':') {
-            let port = if port.is_empty() || port == "0" { "2408" } else { port };
+            let port = if port.is_empty() || port == "0" {
+                "2408"
+            } else {
+                port
+            };
             return Ok(format!("{host}:{port}"));
         }
     }
@@ -397,8 +409,8 @@ pub async fn resolve_endpoints(candidates: &[String], fallback: &str) -> Result<
     }
     let mut seen = HashSet::new();
     let mut endpoints = Vec::new();
-    for candidate in candidates {
-        let normalized = match normalize_endpoint(&candidate) {
+    for candidate in &candidates {
+        let normalized = match normalize_endpoint(candidate) {
             Ok(normalized) => normalized,
             Err(_) => continue,
         };
@@ -458,9 +470,10 @@ async fn lookup_host(host: &str) -> Result<Vec<IpAddr>> {
     if addrs.is_empty() {
         return Err(anyhow!("resolve {host}: no addresses"));
     }
-    DNS_CACHE
-        .lock()
-        .insert(host.to_string(), (addrs.clone(), Instant::now() + DNS_CACHE_TTL));
+    DNS_CACHE.lock().insert(
+        host.to_string(),
+        (addrs.clone(), Instant::now() + DNS_CACHE_TTL),
+    );
     Ok(addrs)
 }
 

@@ -40,8 +40,18 @@ pub fn bind_exec_command_adapters(renames: &mut ToolRenames, platform: &str) {
         renames.set_argument_transform(official, transform);
         true
     }
-    bind(renames, "shell", "exec_command", transform(shell_to_exec_command));
-    bind(renames, "bash", "exec_command", transform(shell_to_exec_command));
+    bind(
+        renames,
+        "shell",
+        "exec_command",
+        transform(shell_to_exec_command),
+    );
+    bind(
+        renames,
+        "bash",
+        "exec_command",
+        transform(shell_to_exec_command),
+    );
     bind(
         renames,
         "todowrite",
@@ -64,11 +74,36 @@ pub fn bind_exec_command_adapters(renames: &mut ToolRenames, platform: &str) {
     bind_native_patch_tools(renames);
     bind_unavailable_adapters(renames, platform);
     if is_windows_platform(platform) {
-        bind(renames, "read", "exec_command", transform(read_to_exec_command));
-        bind(renames, "write", "exec_command", transform(write_to_exec_command));
-        bind(renames, "edit", "exec_command", transform(edit_to_exec_command));
-        bind(renames, "glob", "exec_command", transform(glob_to_exec_command));
-        bind(renames, "grep", "exec_command", transform(grep_to_exec_command));
+        bind(
+            renames,
+            "read",
+            "exec_command",
+            transform(read_to_exec_command),
+        );
+        bind(
+            renames,
+            "write",
+            "exec_command",
+            transform(write_to_exec_command),
+        );
+        bind(
+            renames,
+            "edit",
+            "exec_command",
+            transform(edit_to_exec_command),
+        );
+        bind(
+            renames,
+            "glob",
+            "exec_command",
+            transform(glob_to_exec_command),
+        );
+        bind(
+            renames,
+            "grep",
+            "exec_command",
+            transform(grep_to_exec_command),
+        );
         bind(
             renames,
             "webfetch",
@@ -81,21 +116,56 @@ pub fn bind_exec_command_adapters(renames: &mut ToolRenames, platform: &str) {
             "exec_command",
             transform(websearch_to_exec_command),
         );
-        bind(renames, "skill", "exec_command", transform(skill_to_exec_command));
+        bind(
+            renames,
+            "skill",
+            "exec_command",
+            transform(skill_to_exec_command),
+        );
         return;
     }
-    bind(renames, "read", "exec_command", transform(read_to_shell_command));
-    bind(renames, "write", "exec_command", transform(write_to_shell_command));
-    bind(renames, "edit", "exec_command", transform(edit_to_shell_command));
-    bind(renames, "glob", "exec_command", transform(glob_to_shell_command));
-    bind(renames, "grep", "exec_command", transform(grep_to_shell_command));
+    bind(
+        renames,
+        "read",
+        "exec_command",
+        transform(read_to_shell_command),
+    );
+    bind(
+        renames,
+        "write",
+        "exec_command",
+        transform(write_to_shell_command),
+    );
+    bind(
+        renames,
+        "edit",
+        "exec_command",
+        transform(edit_to_shell_command),
+    );
+    bind(
+        renames,
+        "glob",
+        "exec_command",
+        transform(glob_to_shell_command),
+    );
+    bind(
+        renames,
+        "grep",
+        "exec_command",
+        transform(grep_to_shell_command),
+    );
     bind(
         renames,
         "webfetch",
         "exec_command",
         transform(webfetch_to_shell_command),
     );
-    bind(renames, "skill", "exec_command", transform(skill_to_shell_command));
+    bind(
+        renames,
+        "skill",
+        "exec_command",
+        transform(skill_to_shell_command),
+    );
     bind(
         renames,
         "websearch",
@@ -129,7 +199,10 @@ fn bind_native_patch_tools(renames: &mut ToolRenames) {
 }
 
 pub fn is_patch_tool_name(name: &str) -> bool {
-    matches!(fold_tool_name(name).as_str(), "applypatch" | "patch" | "patchfile")
+    matches!(
+        fold_tool_name(name).as_str(),
+        "applypatch" | "patch" | "patchfile"
+    )
 }
 
 fn write_to_patch_tool(custom: bool) -> ArgumentTransform {
@@ -193,7 +266,10 @@ fn patch_tool_arguments(patch: &str, custom: bool) -> anyhow::Result<String> {
 }
 
 const UNAVAILABLE_TOOLS: [(&str, &str); 7] = [
-    ("execute", "the Code Mode JavaScript runtime is not available here"),
+    (
+        "execute",
+        "the Code Mode JavaScript runtime is not available here",
+    ),
     ("skill", "the skill text is already in your prompt"),
     ("websearch", "web search needs a hosted service"),
     ("todowrite", "the plan is not tracked by this client"),
@@ -222,9 +298,10 @@ fn bind_unavailable_adapters(renames: &mut ToolRenames, platform: &str) {
             "opencode2api: {official} is not available on this client ({reason}); continue without it."
         );
         let platform = platform.to_string();
-        renames.set_argument_transform(&official, Arc::new(move |_raw: &str| {
-            message_transform(&platform, &message)
-        }));
+        renames.set_argument_transform(
+            &official,
+            Arc::new(move |_raw: &str| message_transform(&platform, &message)),
+        );
     }
 }
 
@@ -403,7 +480,11 @@ fn glob_to_exec_command(raw: &str) -> anyhow::Result<String> {
         limit = 100;
     }
     let expression = glob_to_regexp(&pattern);
-    let force = if bool_argument(&arguments, "hidden") { " -Force" } else { "" };
+    let force = if bool_argument(&arguments, "hidden") {
+        " -Force"
+    } else {
+        ""
+    };
     let script = format!(
         "$root = {0}\n$rx = {1}\nGet-ChildItem -LiteralPath $root -Recurse -File{2} -ErrorAction SilentlyContinue | Where-Object {{ $_.FullName.Replace('\\','/') -match $rx }} | Select-Object -First {3} -ExpandProperty FullName",
         ps_literal(&path),
@@ -428,7 +509,11 @@ fn grep_to_exec_command(raw: &str) -> anyhow::Result<String> {
     if limit <= 0 {
         limit = 100;
     }
-    let simple = if bool_argument(&arguments, "literal") { " -SimpleMatch" } else { "" };
+    let simple = if bool_argument(&arguments, "literal") {
+        " -SimpleMatch"
+    } else {
+        ""
+    };
     let case_sensitive = if bool_argument(&arguments, "caseSensitive") {
         " -CaseSensitive"
     } else {
@@ -621,7 +706,11 @@ fn patch_to_exec_command(raw: &str) -> anyhow::Result<String> {
 }
 
 fn ps_bool(value: bool) -> &'static str {
-    if value { "$true" } else { "$false" }
+    if value {
+        "$true"
+    } else {
+        "$false"
+    }
 }
 
 fn ps_literal(value: &str) -> String {
@@ -772,17 +861,28 @@ fn write_to_shell_command(raw: &str) -> anyhow::Result<String> {
     let content = string_argument(&arguments, "content");
     let mut command = format!("mkdir -p {} && ", sh_quote(shell_parent(&path)));
     if content.ends_with('\n') {
-        command.push_str(&shell_heredoc(&format!("cat > {}", sh_quote(&path)), &content, "O2A_EOF"));
+        command.push_str(&shell_heredoc(
+            &format!("cat > {}", sh_quote(&path)),
+            &content,
+            "O2A_EOF",
+        ));
     } else {
         let trimmed = format!("{path}.o2a");
-        command.push_str(&shell_heredoc(&format!("cat > {}", sh_quote(&path)), &content, "O2A_EOF"));
+        command.push_str(&shell_heredoc(
+            &format!("cat > {}", sh_quote(&path)),
+            &content,
+            "O2A_EOF",
+        ));
         command.push_str(&format!(
             "n=$(wc -c < {0}); head -c $((n-1)) {0} > {1} && mv {1} {0}\n",
             sh_quote(&path),
             sh_quote(&trimmed)
         ));
     }
-    command.push_str(&format!("printf '%s\\n' {}\n", sh_quote(&format!("Wrote {path}"))));
+    command.push_str(&format!(
+        "printf '%s\\n' {}\n",
+        sh_quote(&format!("Wrote {path}"))
+    ));
     exec_command_arguments(&command, "")
 }
 
@@ -921,7 +1021,10 @@ fn glob_to_shell_command(raw: &str) -> anyhow::Result<String> {
         " 2>/dev/null | cut -c {}-",
         root.chars().count() + 2
     ));
-    command.push_str(&format!(" | grep -E {}", sh_quote(&posix_glob_regexp(&pattern))));
+    command.push_str(&format!(
+        " | grep -E {}",
+        sh_quote(&posix_glob_regexp(&pattern))
+    ));
     if !prefix.is_empty() {
         command.push_str(&format!(
             " | awk -v p={} '{{print p $0}}'",
@@ -958,13 +1061,12 @@ fn posix_glob_body(pattern: &str) -> String {
             }
             '?' => builder.push_str("[^/]"),
             '{' => {
-                let mut close = None;
-                for offset in index + 1..runes.len() {
-                    if runes[offset] == '}' {
-                        close = Some(offset);
-                        break;
-                    }
-                }
+                let close = runes
+                    .iter()
+                    .enumerate()
+                    .skip(index + 1)
+                    .find(|(_, character)| **character == '}')
+                    .map(|(offset, _)| offset);
                 match close {
                     Some(close) => {
                         builder.push('(');

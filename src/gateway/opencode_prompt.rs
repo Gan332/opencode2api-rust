@@ -63,7 +63,11 @@ pub fn environment(model: &str, environment: Option<&PromptEnvironmentConfig>) -
     .join("\n")
 }
 
-pub fn system_prompt(model: &str, v1: bool, environment: Option<&PromptEnvironmentConfig>) -> String {
+pub fn system_prompt(
+    model: &str,
+    v1: bool,
+    environment: Option<&PromptEnvironmentConfig>,
+) -> String {
     let base = if v1 { PROMPT_V1 } else { PROMPT_V2 };
     format!(
         "{}{}\n{}",
@@ -207,5 +211,7 @@ fn fragments(value: &Value) -> Vec<String> {
 }
 
 fn carries_prompt(value: &Value) -> bool {
-    fragments(value).iter().any(|part| part.contains(PROMPT_MARKER))
+    fragments(value)
+        .iter()
+        .any(|part| part.contains(PROMPT_MARKER))
 }

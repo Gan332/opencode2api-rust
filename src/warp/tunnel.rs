@@ -12,7 +12,7 @@ use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -20,12 +20,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::Duration as StdDuration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const MTU: usize = 1280;
@@ -127,7 +127,7 @@ struct Conn {
 
 /// Owns the tunnel thread and the local SOCKS5 listener.
 pub struct Tunnel {
-    commands: mpsc::Sender<Command>,
+    commands: UnboundedSender<Command>,
     alive: Arc<AtomicBool>,
     socks_addr: SocketAddr,
     join: Mutex<Option<JoinHandle<()>>>,
@@ -150,7 +150,7 @@ impl Tunnel {
         let socks_addr = listener
             .local_addr()
             .map_err(|error| anyhow!("read WARP SOCKS5 address: {error}"))?;
-        let (command_tx, command_rx) = mpsc::channel::<Command>();
+        let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
         let alive = Arc::new(AtomicBool::new(true));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let alive_thread = alive.clone();
@@ -170,11 +170,10 @@ impl Tunnel {
                 let _ = ready_tx.send(result.map(|_| ()));
             })
             .map_err(|error| anyhow!("start WARP tunnel thread: {error}"))?;
-        let ready = tokio::task::spawn_blocking(move || {
-            ready_rx.recv_timeout(StdDuration::from_secs(5))
-        })
-        .await
-        .map_err(|error| anyhow!("join WARP startup: {error}"))?;
+        let ready =
+            tokio::task::spawn_blocking(move || ready_rx.recv_timeout(StdDuration::from_secs(5)))
+                .await
+                .map_err(|error| anyhow!("join WARP startup: {error}"))?;
         match ready {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -372,11 +371,7 @@ impl WarpTunnelDevice {
         }
     }
 
-    fn collect(
-        result: TunnResult<'_>,
-        queue: &mut VecDeque<Vec<u8>>,
-        outgoing: &mut Vec<Vec<u8>>,
-    ) {
+    fn collect(result: TunnResult<'_>, queue: &mut VecDeque<Vec<u8>>, outgoing: &mut Vec<Vec<u8>>) {
         match result {
             TunnResult::WriteToNetwork(packet) => outgoing.push(packet.to_vec()),
             TunnResult::WriteToTunnelV4(packet, _) => queue.push_back(packet.to_vec()),
@@ -414,10 +409,19 @@ impl WarpTunnelDevice {
 }
 
 impl Device for WarpTunnelDevice {
-    type RxToken<'a> = QueueRxToken where Self: 'a;
-    type TxToken<'a> = WarpTxToken where Self: 'a;
+    type RxToken<'a>
+        = QueueRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = WarpTxToken
+    where
+        Self: 'a;
 
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let packet = self.queue.pop_front()?;
         let udp = self.udp.socket_for(self.peer);
         Some((
@@ -440,12 +444,12 @@ impl Device for WarpTunnelDevice {
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
-        DeviceCapabilities {
-            medium: Medium::Ip,
-            max_transmission_unit: MTU,
-            max_burst_size: None,
-            checksum: ChecksumCapabilities::default(),
-        }
+        let mut capabilities = DeviceCapabilities::default();
+        capabilities.medium = Medium::Ip;
+        capabilities.max_transmission_unit = MTU;
+        capabilities.max_burst_size = None;
+        capabilities.checksum = ChecksumCapabilities::default();
+        capabilities
     }
 }
 
@@ -467,6 +471,7 @@ struct StackState {
     dials: Vec<(SocketAddr, tokio::sync::oneshot::Sender<Result<WarpStream>>)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_tunnel(
     private: [u8; 32],
     peer: [u8; 32],
@@ -474,7 +479,7 @@ fn run_tunnel(
     local_v6: Option<Ipv6Addr>,
     source: Option<Ipv6Addr>,
     initial_peer: SocketAddr,
-    commands: mpsc::Receiver<Command>,
+    mut commands: UnboundedReceiver<Command>,
     alive: Arc<AtomicBool>,
 ) -> Result<()> {
     let tunn = Tunn::new(
@@ -534,7 +539,9 @@ fn run_tunnel(
         }
         service_dials(&mut state);
         let now = smol_now();
-        state.interface.poll(now, &mut state.device, &mut state.sockets);
+        state
+            .interface
+            .poll(now, &mut state.device, &mut state.sockets);
         service_conns(&mut state);
         std::thread::sleep(TICK);
     }
@@ -627,7 +634,10 @@ fn service_conns(state: &mut StackState) {
             }
         }
         if !socket.is_open()
-            && !matches!(socket.state(), tcp::State::SynSent | tcp::State::SynReceived)
+            && !matches!(
+                socket.state(),
+                tcp::State::SynSent | tcp::State::SynReceived
+            )
         {
             finished.push(id);
         }

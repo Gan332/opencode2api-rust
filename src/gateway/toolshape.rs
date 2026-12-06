@@ -12,8 +12,19 @@ const V2_JSON: &[u8] = include_bytes!("assets/opencode_tools.json");
 const V1_JSON: &[u8] = include_bytes!("assets/opencode_tools_v1.json");
 
 const V2_ORDER: [&str; 13] = [
-    "edit", "execute", "glob", "grep", "question", "read", "shell", "skill", "subagent",
-    "webfetch", "websearch", "write", "patch",
+    "edit",
+    "execute",
+    "glob",
+    "grep",
+    "question",
+    "read",
+    "shell",
+    "skill",
+    "subagent",
+    "webfetch",
+    "websearch",
+    "write",
+    "patch",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -44,7 +55,13 @@ fn load_official_tools() -> OfficialTools {
                 .get("parameters")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            tools.v2.insert(name, OfficialDefinition { description, parameters });
+            tools.v2.insert(
+                name,
+                OfficialDefinition {
+                    description,
+                    parameters,
+                },
+            );
         }
     }
     if let Ok(Value::Array(entries)) = serde_json::from_slice::<Value>(V1_JSON) {
@@ -52,7 +69,10 @@ fn load_official_tools() -> OfficialTools {
             let Some(function) = entry.get("function") else {
                 continue;
             };
-            let name = function.get("name").and_then(Value::as_str).unwrap_or_default();
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if name.is_empty() {
                 continue;
             }
@@ -67,7 +87,10 @@ fn load_official_tools() -> OfficialTools {
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
             tools.v1.insert(
                 name.to_string(),
-                OfficialDefinition { description, parameters },
+                OfficialDefinition {
+                    description,
+                    parameters,
+                },
             );
             tools.v1_order.push(name.to_string());
         }
@@ -141,7 +164,8 @@ pub fn official_tool_candidates(official: &str) -> Vec<String> {
         "webfetch" => native_then_shell(&["WebFetch"]),
         "websearch" => native_then_shell(&["WebSearch"]),
         "write" => {
-            let mut names = concat_candidates(&[vec!["Write".to_string()], patch_tool_candidates()]);
+            let mut names =
+                concat_candidates(&[vec!["Write".to_string()], patch_tool_candidates()]);
             names.push("exec_command".to_string());
             names
         }
@@ -150,35 +174,30 @@ pub fn official_tool_candidates(official: &str) -> Vec<String> {
     }
 }
 
-fn is_windows_platform(platform: &str) -> bool {
-    match platform.trim().to_ascii_lowercase().as_str() {
-        "windows" | "win32" | "windows_nt" => true,
-        "" | "unknown" => cfg!(windows),
-        _ => false,
-    }
-}
-
 fn v2_shell_description(base: &str, platform: &str) -> String {
     match platform {
         "win32" | "windows" => base.replace("on Linux using bash", "on Windows using powershell"),
         "darwin" => base.replace("on Linux using bash", "on macOS using bash"),
         "linux" => base.to_string(),
-        _ => base.replace(
-            "on Linux using bash",
-            "in the client's shell environment",
-        ),
+        _ => base.replace("on Linux using bash", "in the client's shell environment"),
     }
 }
 
 fn v1_bash_description(base: &str, platform: &str) -> String {
     match platform {
         "win32" | "windows" => base
-            .replace("Executes a given bash command", "Executes a given shell command")
+            .replace(
+                "Executes a given bash command",
+                "Executes a given shell command",
+            )
             .replace("OS: linux, Shell: bash", "OS: windows, Shell: powershell"),
         "darwin" => base.replace("OS: linux, Shell: bash", "OS: darwin, Shell: bash"),
         "linux" => base.to_string(),
         _ => base
-            .replace("Executes a given bash command", "Executes a given shell command")
+            .replace(
+                "Executes a given bash command",
+                "Executes a given shell command",
+            )
             .replace("OS: linux, Shell: bash", "OS: unknown, Shell: unknown"),
     }
 }
@@ -236,14 +255,22 @@ fn same_tool_name(left: &str, right: &str) -> bool {
 fn str_at(map: &Map<String, Value>, path: &[&str]) -> String {
     let mut current: Option<&Value> = None;
     for (index, key) in path.iter().enumerate() {
-        let map = if index == 0 {
-            map
+        let next = if index == 0 {
+            map.get(*key)
         } else {
-            current?.as_object()?
+            current
+                .and_then(Value::as_object)
+                .and_then(|node| node.get(*key))
         };
-        current = map.get(*key);
+        match next {
+            Some(value) => current = Some(value),
+            None => return String::new(),
+        }
     }
-    current.and_then(Value::as_str).unwrap_or_default().to_string()
+    current
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn map_at<'a>(map: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Map<String, Value>> {
@@ -259,17 +286,6 @@ fn map_at<'a>(map: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Map<Stri
     current.and_then(Value::as_object)
 }
 
-fn map_at_mut<'a>(
-    map: &'a mut Map<String, Value>,
-    path: &[&str],
-) -> Option<&'a mut Map<String, Value>> {
-    let mut current: &mut Value = map.get_mut(path.first()?)?;
-    for key in &path[1..] {
-        current = current.as_object_mut()?.get_mut(*key)?;
-    }
-    current.as_object_mut()
-}
-
 fn array_at(map: &Map<String, Value>, key: &str) -> Vec<Value> {
     match map.get(key) {
         Some(Value::Array(items)) => items.clone(),
@@ -281,7 +297,11 @@ fn renamable_tool_name(protocol: Protocol, entry: &Map<String, Value>) -> Option
     match protocol {
         Protocol::Chat => {
             let name = str_at(entry, &["function", "name"]);
-            if name.is_empty() { None } else { Some(name) }
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
         }
         Protocol::Responses => {
             let kind = str_at(entry, &["type"]);
@@ -289,7 +309,11 @@ fn renamable_tool_name(protocol: Protocol, entry: &Map<String, Value>) -> Option
                 return None;
             }
             let name = str_at(entry, &["name"]);
-            if name.is_empty() { None } else { Some(name) }
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
         }
         _ => {
             let kind = str_at(entry, &["type"]);
@@ -297,7 +321,11 @@ fn renamable_tool_name(protocol: Protocol, entry: &Map<String, Value>) -> Option
                 return None;
             }
             let name = str_at(entry, &["name"]);
-            if name.is_empty() { None } else { Some(name) }
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
         }
     }
 }
@@ -353,7 +381,10 @@ fn is_custom_tool_schema(schema: Option<&Map<String, Value>>) -> bool {
 }
 
 pub fn is_patch_tool_name(name: &str) -> bool {
-    matches!(fold_tool_name(name).as_str(), "applypatch" | "patch" | "patchfile")
+    matches!(
+        fold_tool_name(name).as_str(),
+        "applypatch" | "patch" | "patchfile"
+    )
 }
 
 fn is_custom_tool_definition(protocol: Protocol, entry: &Map<String, Value>) -> bool {
@@ -361,7 +392,9 @@ fn is_custom_tool_definition(protocol: Protocol, entry: &Map<String, Value>) -> 
         Protocol::Responses => str_at(entry, &["type"]) == "custom",
         Protocol::Chat => {
             let function = map_at(entry, &["function"]);
-            let parameters = function.and_then(|map| map.get("parameters")).and_then(Value::as_object);
+            let parameters = function
+                .and_then(|map| map.get("parameters"))
+                .and_then(Value::as_object);
             if is_custom_tool_schema(parameters) {
                 return true;
             }
@@ -449,11 +482,9 @@ fn bind_official_tool_aliases(
             }
         }
     }
-    if let Some(declared) = first_declared_tool(
-        renames,
-        declared_names,
-        &["exec_command".to_string()],
-    ) {
+    if let Some(declared) =
+        first_declared_tool(renames, declared_names, &["exec_command".to_string()])
+    {
         for official in official_names {
             if renames.official(official).is_none() {
                 renames.bind_official(official, &declared);
@@ -577,13 +608,15 @@ fn sanitize_tool_choice(
     lane_official: &BTreeSet<String>,
 ) {
     enum Outcome {
-        Absent,
         Skip,
         Unknown,
         Wire(String),
     }
     let outcome = {
-        let Some(choice) = payload.get_mut("tool_choice").and_then(Value::as_object_mut) else {
+        let Some(choice) = payload
+            .get_mut("tool_choice")
+            .and_then(Value::as_object_mut)
+        else {
             return;
         };
         let kind = choice
@@ -617,12 +650,15 @@ fn sanitize_tool_choice(
         }
     };
     match outcome {
-        Outcome::Absent | Outcome::Skip => {}
+        Outcome::Skip => {}
         Outcome::Unknown => {
             payload.remove("tool_choice");
         }
         Outcome::Wire(wire) => {
-            let Some(choice) = payload.get_mut("tool_choice").and_then(Value::as_object_mut) else {
+            let Some(choice) = payload
+                .get_mut("tool_choice")
+                .and_then(Value::as_object_mut)
+            else {
                 return;
             };
             let function = if protocol == Protocol::Chat {
@@ -810,10 +846,7 @@ fn sanitize_tool_history(
                 let Some(item) = raw_item.as_object_mut() else {
                     continue;
                 };
-                let kind = item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
                 if kind != "function_call" && kind != "custom_tool_call" {
                     continue;
                 }
@@ -822,8 +855,7 @@ fn sanitize_tool_history(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                if let Some(wire) =
-                    history_tool_wire_name(&name, declared, renames, lane_official)
+                if let Some(wire) = history_tool_wire_name(&name, declared, renames, lane_official)
                 {
                     item.insert("name".into(), Value::String(wire));
                 } else {
@@ -844,10 +876,7 @@ fn sanitize_tool_history(
                     kept_items.push(raw_item);
                     continue;
                 };
-                let kind = item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
                 if (kind == "function_call_output" || kind == "custom_tool_call_output")
                     && dropped.contains(
                         item.get("call_id")
@@ -858,10 +887,7 @@ fn sanitize_tool_history(
                     continue;
                 }
                 if kind == "function_call" || kind == "custom_tool_call" {
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
                     if history_tool_wire_name(name, declared, renames, lane_official).is_none() {
                         continue;
                     }
@@ -894,14 +920,20 @@ fn rewrite_tool_references(
     }
     match protocol {
         Protocol::Chat => {
-            if let Some(choice) = payload.get_mut("tool_choice").and_then(Value::as_object_mut) {
+            if let Some(choice) = payload
+                .get_mut("tool_choice")
+                .and_then(Value::as_object_mut)
+            {
                 if let Some(function) = choice.get_mut("function").and_then(Value::as_object_mut) {
                     rename_container(function, renames);
                 } else {
                     rename_container(choice, renames);
                 }
             }
-            if let Some(call) = payload.get_mut("function_call").and_then(Value::as_object_mut) {
+            if let Some(call) = payload
+                .get_mut("function_call")
+                .and_then(Value::as_object_mut)
+            {
                 rename_container(call, renames);
             }
             let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
@@ -929,9 +961,14 @@ fn rewrite_tool_references(
             }
         }
         Protocol::Responses => {
-            if let Some(choice) = payload.get_mut("tool_choice").and_then(Value::as_object_mut) {
+            if let Some(choice) = payload
+                .get_mut("tool_choice")
+                .and_then(Value::as_object_mut)
+            {
                 rename_container(choice, renames);
-                if let Some(allowed) = choice.get_mut("allowed_tools").and_then(Value::as_array_mut)
+                if let Some(allowed) = choice
+                    .get_mut("allowed_tools")
+                    .and_then(Value::as_array_mut)
                 {
                     for raw_entry in allowed.iter_mut() {
                         if let Some(entry) = raw_entry.as_object_mut() {
@@ -947,17 +984,17 @@ fn rewrite_tool_references(
                 let Some(item) = raw_item.as_object_mut() else {
                     continue;
                 };
-                let kind = item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
                 if kind == "function_call" || kind == "custom_tool_call" {
                     rename_container(item, renames);
                 }
             }
         }
         Protocol::Anthropic => {
-            if let Some(choice) = payload.get_mut("tool_choice").and_then(Value::as_object_mut) {
+            if let Some(choice) = payload
+                .get_mut("tool_choice")
+                .and_then(Value::as_object_mut)
+            {
                 rename_container(choice, renames);
             }
             let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {

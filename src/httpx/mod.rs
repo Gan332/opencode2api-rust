@@ -3,7 +3,7 @@
 //! same header order, HTTP/1.1 only, and the same body decoders. Requests are
 //! always read fully before they are sent, responses stream.
 
-mod bun;
+pub mod bun;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
@@ -18,15 +18,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::io::StreamReader;
 use url::Url;
 
-pub use bun::{BUN_COMMON_HEADERS, bun_request_head};
+pub use bun::{bun_request_head, BUN_COMMON_HEADERS};
 
 pub const V2_CLIENT_VERSION: &str = "2.1.1";
 pub const V1_CLIENT_VERSION: &str = "1.19.3";
@@ -295,12 +293,11 @@ impl Transport {
             let proxy_addr = proxy_address(proxy);
             let base: BoxStream = match &self.options.dialer {
                 Some(dialer) => dialer.dial(&proxy_addr).await?,
-                None => {
-                    self.direct
-                        .dial(&proxy_addr)
-                        .await
-                        .with_context(|| format!("proxy {proxy_addr}"))?
-                }
+                None => self
+                    .direct
+                    .dial(&proxy_addr)
+                    .await
+                    .with_context(|| format!("proxy {proxy_addr}"))?,
             };
             self.tunnel(proxy, base, &addr).await?
         } else if let Some(dialer) = &self.options.dialer {
@@ -317,7 +314,8 @@ impl Transport {
     }
 
     async fn tls_connect(&self, host: &str, stream: BoxStream) -> Result<BoxStream> {
-        let name = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("invalid tls name"))?;
+        let name =
+            ServerName::try_from(host.to_string()).map_err(|_| anyhow!("invalid tls name"))?;
         let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
         let stream = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, stream))
             .await
@@ -332,8 +330,8 @@ impl Transport {
             let host = proxy
                 .host_str()
                 .ok_or_else(|| anyhow!("proxy has no host"))?;
-            let name =
-                ServerName::try_from(host.to_string()).map_err(|_| anyhow!("invalid proxy name"))?;
+            let name = ServerName::try_from(host.to_string())
+                .map_err(|_| anyhow!("invalid proxy name"))?;
             let connector = tokio_rustls::TlsConnector::from(self.proxy_tls.clone());
             let tls = connector
                 .connect(name, stream)
@@ -402,10 +400,20 @@ impl Transport {
         let decode = !encoding.is_empty() && encoding != "identity";
 
         if decode {
-            let (raw_tx, mut raw_rx) = mpsc::channel::<Result<Bytes>>(8);
+            let (raw_tx, raw_rx) = mpsc::channel::<Result<Bytes>>(8);
             let raw_key = key.clone();
             tokio::spawn(async move {
-                let reusable = read_body(reader, framing, &raw_tx, keep_alive, &raw_key, pool, idle_timeout, max_idle).await;
+                let reusable = read_body(
+                    reader,
+                    framing,
+                    &raw_tx,
+                    keep_alive,
+                    &raw_key,
+                    pool,
+                    idle_timeout,
+                    max_idle,
+                )
+                .await;
                 let _ = reusable;
             });
             let stream = StreamReader::new(ReceiverStream::new(raw_rx));
@@ -418,7 +426,17 @@ impl Transport {
             });
         } else {
             tokio::spawn(async move {
-                read_body(reader, framing, &tx, keep_alive, &key, pool, idle_timeout, max_idle).await;
+                read_body(
+                    reader,
+                    framing,
+                    &tx,
+                    keep_alive,
+                    &key,
+                    pool,
+                    idle_timeout,
+                    max_idle,
+                )
+                .await;
             });
         }
 
@@ -442,18 +460,6 @@ impl Transport {
             idle.remove(key);
         }
         conn
-    }
-
-    fn put_idle(&self, key: String, stream: BoxStream) {
-        let mut idle = self.idle.lock();
-        let conns = idle.entry(key).or_default();
-        if conns.len() >= self.options.max_idle_per_host {
-            return;
-        }
-        conns.push(IdleConn {
-            stream,
-            idle_at: Instant::now(),
-        });
     }
 
     pub fn close_idle(&self) {
@@ -519,6 +525,7 @@ fn framing_for(status: StatusCode, headers: &HeaderMap, head: bool) -> Framing {
     Framing::UntilEof
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_body(
     reader: BufReader<BoxStream>,
     framing: Framing,
@@ -679,9 +686,7 @@ async fn decode_body(
         "deflate" => pump!(compression::ZlibDecoder::new(&mut reader)),
         "br" => pump!(compression::BrotliDecoder::new(&mut reader)),
         "zstd" => pump!(compression::ZstdDecoder::new(&mut reader)),
-        _ => {
-            while reader.read(&mut buffer).await? > 0 {}
-        }
+        _ => while reader.read(&mut buffer).await? > 0 {},
     }
     Ok(())
 }
@@ -698,11 +703,13 @@ fn connection_key(url: &Url) -> String {
 
 fn proxy_address(proxy: &Url) -> String {
     let host = proxy.host_str().unwrap_or_default();
-    let port = proxy.port_or_known_default().unwrap_or(match proxy.scheme() {
-        "https" => 443,
-        "socks5" | "socks5h" => 1080,
-        _ => 80,
-    });
+    let port = proxy
+        .port_or_known_default()
+        .unwrap_or(match proxy.scheme() {
+            "https" => 443,
+            "socks5" | "socks5h" => 1080,
+            _ => 80,
+        });
     format!("{host}:{port}")
 }
 
@@ -841,9 +848,7 @@ fn split_host_port(address: &str) -> Result<(String, u16)> {
     Ok((host.to_string(), port.parse::<u16>()?))
 }
 
-async fn read_response_head(
-    reader: &mut BufReader<BoxStream>,
-) -> Result<(StatusCode, HeaderMap)> {
+async fn read_response_head(reader: &mut BufReader<BoxStream>) -> Result<(StatusCode, HeaderMap)> {
     loop {
         let mut line = Vec::new();
         if reader.read_until(b'\n', &mut line).await? == 0 {
@@ -888,6 +893,7 @@ async fn read_response_head(
     }
 }
 
+#[allow(deprecated)]
 fn default_tls_config() -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -918,7 +924,10 @@ fn regular_request_head(
     let mut has_encoding = false;
     for (name, value) in headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if matches!(lower.as_str(), "host" | "connection" | "content-length" | "transfer-encoding") {
+        if matches!(
+            lower.as_str(),
+            "host" | "connection" | "content-length" | "transfer-encoding"
+        ) {
             continue;
         }
         if lower == "accept-encoding" {

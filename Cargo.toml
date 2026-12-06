@@ -2,7 +2,7 @@
 name = "opencode2api"
 version = "1.5.2"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.84"
 description = "OpenAI-compatible gateway for OpenCode Zen/Go with WARP egress"
 license = "GPL-3.0-or-later"
 build = "build.rs"
@@ -25,7 +25,6 @@ hex = "0.4"
 http = "1"
 http-body-util = "0.1"
 httparse = "1"
-indexmap = { version = "2", features = ["serde"] }
 mime_guess = "2"
 once_cell = "1"
 parking_lot = "0.12"
@@ -39,9 +38,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
-socket2 = { version = "0.5", features = ["all"] }
 subtle = "2"
-thiserror = "2"
 time = { version = "0.3", features = ["serde", "serde-well-known", "formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

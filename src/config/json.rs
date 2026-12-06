@@ -86,7 +86,7 @@ pub fn migrate_oauth_fields(data: &[u8]) -> Result<Vec<u8>> {
     let mut changed = false;
     for (name, value) in object {
         let folded = name.to_ascii_lowercase();
-        if !seen.insert(folded) {
+        if !seen.insert(folded.clone()) {
             bail!("configuration fields must not be repeated");
         }
         let canonical = match folded.as_str() {

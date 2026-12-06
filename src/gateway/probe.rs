@@ -31,9 +31,10 @@ pub async fn probe_free_model(gateway: &Gateway, model: &str) -> ProbeResult {
     let cfg = &gateway.cfg;
     let has_zen = !cfg.zen_keys.is_empty() || cfg.zen_oauth.is_some();
     let has_go = !cfg.go_keys.is_empty() || cfg.go_oauth.is_some();
-    let diagnostic = gateway
-        .catalog
-        .diagnostic(model, Some(Protocol::Chat), has_zen, has_go, cfg.anonymous);
+    let diagnostic =
+        gateway
+            .catalog
+            .diagnostic(model, Some(Protocol::Chat), has_zen, has_go, cfg.anonymous);
     let protocol = diagnostic
         .native_protocols
         .get(&Tier::Zen)
@@ -72,14 +73,22 @@ pub async fn probe_free_model(gateway: &Gateway, model: &str) -> ProbeResult {
     let mut result = ProbeResult::default();
     let mut inconclusive = String::new();
     for lane in lanes {
-        if !cfg.active_probes {
+        if !cfg.models.active_probes {
             return ProbeResult {
                 reason: "active_probes_disabled".into(),
                 ..Default::default()
             };
         }
-        let mut outcome =
-            probe_attempt(gateway, &lane.base_url, &lane.key, model, protocol, lane.anonymous, "").await;
+        let mut outcome = probe_attempt(
+            gateway,
+            &lane.base_url,
+            &lane.key,
+            model,
+            protocol,
+            lane.anonymous,
+            "",
+        )
+        .await;
         outcome.channel = lane.name.to_string();
         if outcome.success {
             if cfg.forced_effort(model) == "auto" && protocol != Protocol::SystemOne {
@@ -141,12 +150,7 @@ async fn probe_effort_ceiling(
     }
 }
 
-fn probe_payload(
-    model: &str,
-    protocol: Protocol,
-    effort: &str,
-    base_url: &str,
-) -> Result<Vec<u8>> {
+fn probe_payload(model: &str, protocol: Protocol, effort: &str, base_url: &str) -> Result<Vec<u8>> {
     if protocol == Protocol::SystemOne {
         let payload = json!({
             "model": model,
@@ -201,25 +205,24 @@ async fn probe_attempt(
         base_url: base_url.to_string(),
         key: key.to_string(),
         anonymous,
-        channel: if anonymous { "anonymous".into() } else { "zen".into() },
+        channel: if anonymous {
+            "anonymous".into()
+        } else {
+            "zen".into()
+        },
         oauth_model_id: String::new(),
     };
     let empty = JMap::new();
-    let request = match upstream::build_request(
-        &gateway.client,
-        &target,
-        &body,
-        &HeaderMap::new(),
-        &empty,
-    ) {
-        Ok(request) => request.timeout(Duration::from_secs(60)),
-        Err(_) => {
-            return ProbeResult {
-                reason: "request_creation_error".into(),
-                ..Default::default()
+    let request =
+        match upstream::build_request(&gateway.client, &target, &body, &HeaderMap::new(), &empty) {
+            Ok(request) => request.timeout(Duration::from_secs(60)),
+            Err(_) => {
+                return ProbeResult {
+                    reason: "request_creation_error".into(),
+                    ..Default::default()
+                }
             }
-        }
-    };
+        };
     let response = match tokio::time::timeout(Duration::from_secs(65), request.send()).await {
         Ok(Ok(response)) => response,
         Ok(Err(_)) => {
@@ -237,8 +240,8 @@ async fn probe_attempt(
             }
         }
     };
-    let status = StatusCode::from_u16(response.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if !status.is_success() {
         let body = response.bytes().await.unwrap_or_default().to_vec();
         let text = String::from_utf8_lossy(&body);
@@ -280,13 +283,12 @@ async fn probe_attempt(
         attempted: true,
         ..Default::default()
     };
-    let result: Result<()> = if content_type.contains("text/event-stream")
-        && protocol != Protocol::SystemOne
-    {
-        crate::protocol::stream::collapse_stream(&bytes[..], protocol, model).map(|_| ())
-    } else {
-        validate_document(&bytes, protocol)
-    };
+    let result: Result<()> =
+        if content_type.contains("text/event-stream") && protocol != Protocol::SystemOne {
+            crate::protocol::stream::collapse_stream(&bytes[..], protocol, model).map(|_| ())
+        } else {
+            validate_document(&bytes, protocol)
+        };
     match result {
         Ok(()) => {
             outcome.success = true;
@@ -307,7 +309,12 @@ async fn probe_attempt(
 
 fn validate_document(bytes: &[u8], protocol: Protocol) -> Result<()> {
     let document: Value = serde_json::from_slice(bytes)?;
-    if document.is_null() || document.get("error").map(|value| !value.is_null()).unwrap_or(false) {
+    if document.is_null()
+        || document
+            .get("error")
+            .map(|value| !value.is_null())
+            .unwrap_or(false)
+    {
         return Err(anyhow!("upstream error envelope"));
     }
     match protocol {
@@ -327,7 +334,11 @@ fn validate_document(bytes: &[u8], protocol: Protocol) -> Result<()> {
             }
         }
         Protocol::Anthropic => {
-            if !document.get("content").map(Value::is_array).unwrap_or(false) {
+            if !document
+                .get("content")
+                .map(Value::is_array)
+                .unwrap_or(false)
+            {
                 return Err(anyhow!("invalid response schema"));
             }
         }
@@ -337,7 +348,11 @@ fn validate_document(bytes: &[u8], protocol: Protocol) -> Result<()> {
             }
         }
         Protocol::Chat => {
-            if !document.get("choices").map(Value::is_array).unwrap_or(false) {
+            if !document
+                .get("choices")
+                .map(Value::is_array)
+                .unwrap_or(false)
+            {
                 return Err(anyhow!("invalid response schema"));
             }
         }
@@ -350,10 +365,7 @@ pub fn is_effort_rejection(status: u16, body: &str) -> bool {
         return false;
     }
     let text = body.to_ascii_lowercase();
-    if !text.contains("effort")
-        && !text.contains("thinking")
-        && !text.contains("reasoning")
-    {
+    if !text.contains("effort") && !text.contains("thinking") && !text.contains("reasoning") {
         return false;
     }
     [

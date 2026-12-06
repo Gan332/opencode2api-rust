@@ -3,22 +3,20 @@
 use crate::identity;
 use crate::jsonutil::{self, JMap};
 use crate::protocol::bridge::{
-    as_prefix, as_slice, bridge_blocks_text, first_non_null, int_at, map_at, merge_usage,
-    obj, reasoning_effort, slice_at, string_at, string_of, BridgeBlock, BridgeResponse, ToolResult,
-    Usage,
+    as_prefix, bridge_blocks_text, int_at, slice_at, string_at, string_of, BridgeBlock,
+    BridgeResponse, Usage,
 };
 use crate::protocol::content::{
     bridge_arguments_json, bridge_reasoning_signature, bridge_reasoning_text,
-    bridge_tool_result_content, decode_anthropic_blocks_checked, decode_chat_reasoning,
-    decode_openai_blocks_checked, decode_responses_reasoning, encode_anthropic_blocks,
-    encode_responses_reasoning,
+    decode_anthropic_blocks_checked, decode_chat_reasoning, decode_openai_blocks_checked,
+    decode_responses_reasoning, encode_anthropic_blocks, encode_responses_reasoning,
 };
-use crate::protocol::request::responses_tool_content;
 use crate::protocol::tools::ToolRenames;
 use crate::protocol::Protocol;
 use anyhow::{bail, Result};
 use serde_json::Value;
 
+#[derive(Debug)]
 pub struct StreamFailure {
     pub message: String,
     pub kind: String,
@@ -50,7 +48,9 @@ pub fn convert_response(
             kind: "upstream_error".into(),
         }));
     }
-    Ok(serde_json::to_vec(&encode_bridge_response(to, &response, renames))?)
+    Ok(serde_json::to_vec(&encode_bridge_response(
+        to, &response, renames,
+    ))?)
 }
 
 pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<BridgeResponse> {
@@ -85,12 +85,19 @@ pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<Bridge
                 .unwrap_or(Value::Null);
             response.reasoning = decode_chat_reasoning(&message);
             let blocks = decode_openai_blocks_checked(
-                message.as_object().and_then(|map| map.get("content")).unwrap_or(&Value::Null),
+                message
+                    .as_object()
+                    .and_then(|map| map.get("content"))
+                    .unwrap_or(&Value::Null),
             )
             .map_err(|error| anyhow::anyhow!("chat response content: {error}"))?;
             response.text = response_text_blocks(&blocks, "Chat")?;
             for raw in slice_at(&message, &["tool_calls"]) {
-                let function = raw.as_object().and_then(|map| map.get("function")).cloned().unwrap_or(Value::Null);
+                let function = raw
+                    .as_object()
+                    .and_then(|map| map.get("function"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 response.tools.push(BridgeBlock {
                     kind: "tool_call".into(),
                     id: string_of(&raw, "id"),
@@ -100,7 +107,7 @@ pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<Bridge
                 });
             }
             response.stop = canonical_chat_stop(&string_of(choice, "finish_reason"));
-            response.usage = decode_openai_usage(input.get("usage"));
+            response.usage = decode_openai_usage(input.get("usage").and_then(Value::as_object));
         }
         Protocol::Responses => {
             for raw in slice_at(&value, &["output"]) {
@@ -108,33 +115,52 @@ pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<Bridge
                     "reasoning" => response.reasoning.extend(decode_responses_reasoning(&raw)),
                     "message" => {
                         let blocks = decode_openai_blocks_checked(
-                            raw.as_object().and_then(|map| map.get("content")).unwrap_or(&Value::Null),
+                            raw.as_object()
+                                .and_then(|map| map.get("content"))
+                                .unwrap_or(&Value::Null),
                         )
                         .map_err(|error| anyhow::anyhow!("Responses response content: {error}"))?;
-                        response.text.push_str(&response_text_blocks(&blocks, "Responses")?);
+                        response
+                            .text
+                            .push_str(&response_text_blocks(&blocks, "Responses")?);
                     }
                     "function_call" => response.tools.push(BridgeBlock {
                         kind: "tool_call".into(),
-                        id: jsonutil::first_string(&[string_of(&raw, "call_id"), string_of(&raw, "id")]),
+                        id: jsonutil::first_string(&[
+                            string_of(&raw, "call_id"),
+                            string_of(&raw, "id"),
+                        ]),
                         name: string_of(&raw, "name"),
                         arguments_json: string_of(&raw, "arguments"),
                         ..Default::default()
                     }),
                     "custom_tool_call" => response.tools.push(BridgeBlock {
                         kind: "tool_call".into(),
-                        id: jsonutil::first_string(&[string_of(&raw, "call_id"), string_of(&raw, "id")]),
+                        id: jsonutil::first_string(&[
+                            string_of(&raw, "call_id"),
+                            string_of(&raw, "id"),
+                        ]),
                         name: string_of(&raw, "name"),
                         arguments_json: crate::protocol::content::custom_tool_call_arguments(
-                            raw.as_object().and_then(|map| map.get("input")).unwrap_or(&Value::Null),
+                            raw.as_object()
+                                .and_then(|map| map.get("input"))
+                                .unwrap_or(&Value::Null),
                         ),
                         ..Default::default()
                     }),
                     other => bail!("Responses response has unsupported output item type {other:?}"),
                 }
             }
-            response.stop = if response.tools.is_empty() { "stop".into() } else { "tool_calls".into() };
+            response.stop = if response.tools.is_empty() {
+                "stop".into()
+            } else {
+                "tool_calls".into()
+            };
             if string_of(&value, "status") == "incomplete" {
-                response.stop = canonical_responses_incomplete(&string_at(&value, &["incomplete_details", "reason"]));
+                response.stop = canonical_responses_incomplete(&string_at(
+                    &value,
+                    &["incomplete_details", "reason"],
+                ));
             } else if string_of(&value, "status") == "failed" {
                 response.stop = "error".into();
                 response.error = jsonutil::first_string(&[
@@ -142,7 +168,7 @@ pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<Bridge
                     "upstream Responses request failed".into(),
                 ]);
             }
-            response.usage = decode_openai_usage(input.get("usage"));
+            response.usage = decode_openai_usage(input.get("usage").and_then(Value::as_object));
         }
         Protocol::Anthropic => {
             if string_of(&value, "type") == "error" {
@@ -151,8 +177,9 @@ pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<Bridge
                     "upstream Anthropic request failed".into(),
                 ]);
             }
-            let blocks = decode_anthropic_blocks_checked(input.get("content").unwrap_or(&Value::Null))
-                .map_err(|error| anyhow::anyhow!("Anthropic response content: {error}"))?;
+            let blocks =
+                decode_anthropic_blocks_checked(input.get("content").unwrap_or(&Value::Null))
+                    .map_err(|error| anyhow::anyhow!("Anthropic response content: {error}"))?;
             for block in blocks {
                 match block.kind.as_str() {
                     "reasoning" => response.reasoning.push(block),
@@ -162,7 +189,7 @@ pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<Bridge
                 }
             }
             response.stop = canonical_anthropic_stop(&jsonutil::get_str(input, "stop_reason"));
-            response.usage = decode_anthropic_usage(input.get("usage"));
+            response.usage = decode_anthropic_usage(input.get("usage").and_then(Value::as_object));
         }
         Protocol::SystemOne => bail!("unsupported response protocol systemone"),
     }
@@ -251,19 +278,21 @@ pub fn encode_bridge_response(
                     serde_json::to_string(&arguments).unwrap_or_else(|_| "\"{}\"".into())
                 )));
             }
-            let (status, incomplete) = if response.stop == "length" || response.stop == "content_filter" {
-                (
-                    "incomplete",
-                    jsonutil::parse_json_or_string(&format!(
-                        "{{\"reason\":{}}}",
-                        serde_json::to_string(&responses_incomplete_reason(&response.stop)).unwrap_or_else(|_| "\"max_output_tokens\"".into())
-                    )),
-                )
-            } else if response.stop == "error" {
-                ("failed", Value::Null)
-            } else {
-                ("completed", Value::Null)
-            };
+            let (status, incomplete) =
+                if response.stop == "length" || response.stop == "content_filter" {
+                    (
+                        "incomplete",
+                        jsonutil::parse_json_or_string(&format!(
+                            "{{\"reason\":{}}}",
+                            serde_json::to_string(&responses_incomplete_reason(&response.stop))
+                                .unwrap_or_else(|_| "\"max_output_tokens\"".into())
+                        )),
+                    )
+                } else if response.stop == "error" {
+                    ("failed", Value::Null)
+                } else {
+                    ("completed", Value::Null)
+                };
             jsonutil::parse_json_or_string(&format!(
                 "{{\"id\":{},\"object\":\"response\",\"created_at\":{},\"status\":{},\"model\":{},\"output\":{},\"error\":null,\"incomplete_details\":{},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{},\"total_tokens\":{},\"input_tokens_details\":{{\"cached_tokens\":{}}},\"output_tokens_details\":{{\"reasoning_tokens\":{}}}}}}}",
                 serde_json::to_string(&as_prefix(&response.id, "resp")).unwrap_or_else(|_| "\"\"".into()),
@@ -293,7 +322,8 @@ pub fn encode_bridge_response(
                     "{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{}}}",
                     serde_json::to_string(&tool.id).unwrap_or_else(|_| "\"\"".into()),
                     serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into()),
-                    serde_json::to_string(&jsonutil::parse_json_or_string(&arguments)).unwrap_or_else(|_| "null".into())
+                    serde_json::to_string(&jsonutil::parse_json_or_string(&arguments))
+                        .unwrap_or_else(|_| "null".into())
                 )));
             }
             jsonutil::parse_json_or_string(&format!(
@@ -324,8 +354,14 @@ fn resolve_tool_call(renames: &ToolRenames, tool: &BridgeBlock) -> (String, Stri
 
 pub fn decode_openai_usage(usage: Option<&JMap>) -> Usage {
     let usage = Value::Object(usage.cloned().unwrap_or_default());
-    let input = jsonutil::first_non_zero(&[int_at(&usage, &["prompt_tokens"]), int_at(&usage, &["input_tokens"])]);
-    let output = jsonutil::first_non_zero(&[int_at(&usage, &["completion_tokens"]), int_at(&usage, &["output_tokens"])]);
+    let input = jsonutil::first_non_zero(&[
+        int_at(&usage, &["prompt_tokens"]),
+        int_at(&usage, &["input_tokens"]),
+    ]);
+    let output = jsonutil::first_non_zero(&[
+        int_at(&usage, &["completion_tokens"]),
+        int_at(&usage, &["output_tokens"]),
+    ]);
     let mut total = int_at(&usage, &["total_tokens"]);
     if total == 0 {
         total = input + output;
@@ -336,15 +372,28 @@ pub fn decode_openai_usage(usage: Option<&JMap>) -> Usage {
     ]);
     let cache_creation = jsonutil::first_non_zero(&[
         int_at(&usage, &["cache_creation_input_tokens"]),
-        int_at(&usage, &["prompt_tokens_details", "cache_creation_input_tokens"]),
+        int_at(
+            &usage,
+            &["prompt_tokens_details", "cache_creation_input_tokens"],
+        ),
         int_at(&usage, &["prompt_tokens_details", "cache_write_tokens"]),
-        int_at(&usage, &["input_tokens_details", "cache_creation_input_tokens"]),
+        int_at(
+            &usage,
+            &["input_tokens_details", "cache_creation_input_tokens"],
+        ),
     ]);
     let reasoning = jsonutil::first_non_zero(&[
         int_at(&usage, &["completion_tokens_details", "reasoning_tokens"]),
         int_at(&usage, &["output_tokens_details", "reasoning_tokens"]),
     ]);
-    Usage { input, output, total, cached, cache_creation, reasoning }
+    Usage {
+        input,
+        output,
+        total,
+        cached,
+        cache_creation,
+        reasoning,
+    }
 }
 
 pub fn decode_anthropic_usage(usage: Option<&JMap>) -> Usage {
@@ -354,7 +403,14 @@ pub fn decode_anthropic_usage(usage: Option<&JMap>) -> Usage {
     let cache_creation = int_at(&usage, &["cache_creation_input_tokens"]);
     let output = int_at(&usage, &["output_tokens"]);
     input += cached + cache_creation;
-    Usage { input, output, total: input + output, cached, cache_creation, reasoning: 0 }
+    Usage {
+        input,
+        output,
+        total: input + output,
+        cached,
+        cache_creation,
+        reasoning: 0,
+    }
 }
 
 pub fn openai_usage(usage: &Usage) -> Value {
@@ -430,17 +486,28 @@ pub fn usable_tool_blocks(tools: &[BridgeBlock]) -> Vec<BridgeBlock> {
 }
 
 pub fn canonical_responses_incomplete(reason: &str) -> String {
-    if reason == "content_filter" { "content_filter".into() } else { "length".into() }
+    if reason == "content_filter" {
+        "content_filter".into()
+    } else {
+        "length".into()
+    }
 }
 
 pub fn responses_incomplete_reason(stop: &str) -> String {
-    if stop == "content_filter" { "content_filter".into() } else { "max_output_tokens".into() }
+    if stop == "content_filter" {
+        "content_filter".into()
+    } else {
+        "max_output_tokens".into()
+    }
 }
 
 pub fn response_text_blocks(blocks: &[BridgeBlock], protocol: &str) -> Result<String> {
     for block in blocks {
         if block.kind != "text" {
-            bail!("{protocol} response contains unsupported {} content block", block.kind);
+            bail!(
+                "{protocol} response contains unsupported {} content block",
+                block.kind
+            );
         }
     }
     Ok(bridge_blocks_text(blocks))
@@ -500,13 +567,13 @@ pub fn freeform_tool_input(arguments: &str) -> String {
     arguments.to_string()
 }
 
-pub fn rename_tool_in_map(
-    payload: &mut JMap,
-    protocol: Protocol,
-    renames: &ToolRenames,
-) -> bool {
+pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &ToolRenames) -> bool {
     fn rename(container: &mut JMap, renames: &ToolRenames) -> bool {
-        let Some(name) = container.get("name").and_then(Value::as_str).map(str::to_string) else {
+        let Some(name) = container
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
             return false;
         };
         let mut changed = false;
@@ -535,7 +602,9 @@ pub fn rename_tool_in_map(
                 if let Some(name) = item.get("name").and_then(Value::as_str) {
                     if renames.is_custom(name) {
                         let input = freeform_tool_input(
-                            item.get("arguments").and_then(Value::as_str).unwrap_or_default(),
+                            item.get("arguments")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
                         );
                         item.insert("input".into(), Value::String(input));
                         item.remove("arguments");

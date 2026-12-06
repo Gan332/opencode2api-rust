@@ -104,7 +104,8 @@ impl AvailabilityRegistry {
         if manual {
             item.disabled = false;
             item.reason = "manually_enabled".into();
-            item.next_check = Some(now + time::Duration::seconds(FREE_MODEL_CHECK_INTERVAL.as_secs() as i64));
+            item.next_check =
+                Some(now + time::Duration::seconds(FREE_MODEL_CHECK_INTERVAL.as_secs() as i64));
         } else {
             item.reason = "auto_probe".into();
             item.next_check = None;
@@ -214,15 +215,13 @@ impl AvailabilityRegistry {
         if success {
             item.disabled = false;
             item.reason = "passive_traffic_succeeded".into();
-            item.next_check = Some(
-                now + time::Duration::seconds(FREE_MODEL_CHECK_INTERVAL.as_secs() as i64),
-            );
+            item.next_check =
+                Some(now + time::Duration::seconds(FREE_MODEL_CHECK_INTERVAL.as_secs() as i64));
         } else if is_model_unavailable_reason(status, body) {
             item.disabled = true;
             item.reason = "model_unavailable".into();
-            item.next_check = Some(
-                now + time::Duration::seconds(FAILED_MODEL_CHECK_INTERVAL.as_secs() as i64),
-            );
+            item.next_check =
+                Some(now + time::Duration::seconds(FAILED_MODEL_CHECK_INTERVAL.as_secs() as i64));
         }
         items.insert(model.to_string(), item);
         let data = serde_json::to_vec_pretty(&*items)?;

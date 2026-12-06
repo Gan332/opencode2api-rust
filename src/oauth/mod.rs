@@ -2,7 +2,7 @@
 
 use crate::httpx;
 use crate::protocol::Protocol;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -115,7 +115,9 @@ impl std::fmt::Display for OAuthError {
         let message = match self.code.as_str() {
             "authorization_pending" => "OpenCode authorization is awaiting approval",
             "slow_down" => "OpenCode authorization polling must slow down",
-            "invalid_grant" | "expired_token" => "OpenCode authorization expired or was revoked; sign in again",
+            "invalid_grant" | "expired_token" => {
+                "OpenCode authorization expired or was revoked; sign in again"
+            }
             "access_denied" => "OpenCode authorization was denied",
             "unauthorized" => "OpenCode sign-in is no longer authorized; sign in again",
             "sso_required" => "OpenCode workspace requires a new SSO sign-in",
@@ -143,9 +145,7 @@ impl Credential {
         {
             return Err(OAuthError::new("invalid_credential").into());
         }
-        if !self.organization_id.is_empty()
-            && !valid_opaque(&self.organization_id, 1024)
-        {
+        if !self.organization_id.is_empty() && !valid_opaque(&self.organization_id, 1024) {
             return Err(OAuthError::new("invalid_credential").into());
         }
         if !valid_text(&self.account_id, 1024)
@@ -172,8 +172,8 @@ impl Connection {
             return Err(no_routes_error(plan).into());
         }
         for (model, route) in &self.routes {
-            let base = normalize_base_for_plan(&route.base_url, route.protocol, plan)
-                .unwrap_or_default();
+            let base =
+                normalize_base_for_plan(&route.base_url, route.protocol, plan).unwrap_or_default();
             if !valid_opaque(model, 1024)
                 || !valid_opaque(&route.model_id, 1024)
                 || base != route.base_url
@@ -217,16 +217,28 @@ impl Client {
                 None,
             )
             .await?;
-        let response: Value = serde_json::from_slice(&body)
-            .map_err(|_| OAuthError::new("invalid_response"))?;
-        let device_code = response.get("device_code").and_then(Value::as_str).unwrap_or_default();
-        let user_code = response.get("user_code").and_then(Value::as_str).unwrap_or_default();
+        let response: Value =
+            serde_json::from_slice(&body).map_err(|_| OAuthError::new("invalid_response"))?;
+        let device_code = response
+            .get("device_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let user_code = response
+            .get("user_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let verification = response
             .get("verification_uri_complete")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let expires_in = response.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
-        let interval = response.get("interval").and_then(Value::as_i64).unwrap_or(0);
+        let expires_in = response
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let interval = response
+            .get("interval")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         if !valid_opaque(device_code, MAXIMUM_TOKEN_SIZE)
             || !valid_opaque(user_code, 256)
             || !valid_text(verification, 8192)
@@ -334,7 +346,12 @@ impl Client {
     ) -> Result<HashMap<String, Route>> {
         credential.validate()?;
         let body = self
-            .request(reqwest::Method::GET, "/api/v2/config", None, Some(credential))
+            .request(
+                reqwest::Method::GET,
+                "/api/v2/config",
+                None,
+                Some(credential),
+            )
             .await?;
         let response: Value =
             serde_json::from_slice(&body).map_err(|_| OAuthError::new("invalid_response"))?;
@@ -342,13 +359,20 @@ impl Client {
             .get("providers")
             .and_then(Value::as_object)
             .ok_or_else(|| OAuthError::new("invalid_response"))?;
-        let mut routes = HashMap::new();
-        let mut ambiguous = HashMap::new();
+        let mut routes: HashMap<String, Route> = HashMap::new();
+        let mut ambiguous: HashMap<String, bool> = HashMap::new();
         for provider in providers.values() {
-            if provider.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
+            if provider
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 continue;
             }
-            let provider_package = provider.get("package").and_then(Value::as_str).unwrap_or_default();
+            let provider_package = provider
+                .get("package")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let provider_base = provider
                 .get("settings")
                 .and_then(|settings| settings.get("baseURL"))
@@ -358,7 +382,10 @@ impl Client {
                 continue;
             };
             for (name, model) in models {
-                if model.get("disabled").and_then(Value::as_bool).unwrap_or(false)
+                if model
+                    .get("disabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
                     || !valid_opaque(name, 1024)
                     || ambiguous.contains_key(name)
                 {
@@ -433,10 +460,22 @@ impl Client {
                 return Err(response_error(400, &response).into());
             }
         }
-        let access_token = response.get("access_token").and_then(Value::as_str).unwrap_or_default();
-        let refresh_token = response.get("refresh_token").and_then(Value::as_str).unwrap_or_default();
-        let expires_in = response.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
-        let organization_id = response.get("org_id").and_then(Value::as_str).unwrap_or_default();
+        let access_token = response
+            .get("access_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let refresh_token = response
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let expires_in = response
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let organization_id = response
+            .get("org_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if !valid_opaque(access_token, MAXIMUM_TOKEN_SIZE)
             || !valid_opaque(refresh_token, MAXIMUM_TOKEN_SIZE)
             || !(1..=30 * 86400).contains(&expires_in)
@@ -469,7 +508,10 @@ impl Client {
             request = request.json(payload);
         }
         if let Some(credential) = credential {
-            request = request.header("Authorization", format!("Bearer {}", credential.access_token));
+            request = request.header(
+                "Authorization",
+                format!("Bearer {}", credential.access_token),
+            );
             if !credential.organization_id.is_empty() {
                 request = request.header("x-org-id", &credential.organization_id);
             }
@@ -505,7 +547,10 @@ fn response_error(status: u16, body: &Value) -> OAuthError {
     if tag == "Unauthorized" {
         return OAuthError::new("unauthorized");
     }
-    let error = body.get("error").and_then(Value::as_str).unwrap_or_default();
+    let error = body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if matches!(
         error,
         "authorization_pending" | "slow_down" | "invalid_grant" | "expired_token" | "access_denied"
@@ -555,14 +600,14 @@ fn package_protocol(package: &str) -> Option<Protocol> {
 }
 
 fn normalize_base_for_plan(raw: &str, protocol: Protocol, plan: Plan) -> Option<String> {
-    if !matches!(protocol, Protocol::Chat | Protocol::Responses | Protocol::Anthropic) {
+    if !matches!(
+        protocol,
+        Protocol::Chat | Protocol::Responses | Protocol::Anthropic
+    ) {
         return None;
     }
     let parsed = Url::parse(raw).ok()?;
-    if !official_url(&parsed)
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
+    if !official_url(&parsed) || parsed.query().is_some() || parsed.fragment().is_some() {
         return None;
     }
     let mut path = parsed.path().trim_end_matches('/').to_string();
@@ -601,7 +646,9 @@ fn normalize_base_for_plan(raw: &str, protocol: Protocol, plan: Plan) -> Option<
 fn valid_opaque(value: &str, limit: usize) -> bool {
     !value.is_empty()
         && value.len() <= limit
-        && value.chars().all(|character| character > ' ' && character <= '~')
+        && value
+            .chars()
+            .all(|character| character > ' ' && character <= '~')
 }
 
 fn valid_text(value: &str, limit: usize) -> bool {

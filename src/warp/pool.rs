@@ -26,7 +26,11 @@ pub struct DuplicateEgress(pub String);
 
 impl std::fmt::Display for DuplicateEgress {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "WARP egress is already active or cooling down: {}", self.0)
+        write!(
+            formatter,
+            "WARP egress is already active or cooling down: {}",
+            self.0
+        )
     }
 }
 
@@ -61,7 +65,7 @@ impl Pool {
         let stack = crate::warp::parse_stack(&options.stack)?;
         if !options.source_ipv6.is_empty() {
             let source = random_source(&options.source_ipv6)?;
-            if !source.is_unspecified() && source.is_ipv4() {
+            if !source.is_unspecified() && source.to_ipv4_mapped().is_some() {
                 return Err(anyhow!("WARP outer source must be an IPv6 prefix"));
             }
         }
@@ -154,7 +158,11 @@ impl Pool {
             inner.cooling.retain(|_, until| *until > now);
             let usable = !key.is_empty()
                 && !inner.reserved.contains(&key)
-                && inner.cooling.get(&key).map(|until| *until <= now).unwrap_or(true);
+                && inner
+                    .cooling
+                    .get(&key)
+                    .map(|until| *until <= now)
+                    .unwrap_or(true);
             if usable {
                 inner.reserved.insert(key.clone());
                 drop(inner);
@@ -177,7 +185,9 @@ impl Pool {
 
     pub async fn acquire(self: &Arc<Self>) -> Result<Lease> {
         loop {
+            let mut acquired: Option<Arc<Exit>> = None;
             let notified;
+            let need_refill;
             {
                 let mut inner = self.inner.lock();
                 if inner.closed {
@@ -190,30 +200,39 @@ impl Pool {
                     let exit = inner.active[index].clone();
                     if exit.add_ref() {
                         inner.inflight += 1;
-                        drop(inner);
-                        self.start_refill();
-                        return Ok(Lease::new(self.clone(), exit));
+                        acquired = Some(exit);
+                        break;
                     }
                 }
-                inner.waiting += 1;
-                notified = self.notify.notified();
-                let need_refill = inner.active.len() < self.desired_locked(&inner);
-                drop(inner);
-                if need_refill {
-                    self.start_refill();
+                if acquired.is_some() {
+                    notified = None;
+                    need_refill = false;
+                } else {
+                    inner.waiting += 1;
+                    notified = Some(self.notify.notified());
+                    need_refill = inner.active.len() < self.desired_locked(&inner);
                 }
-                notified.await;
-                self.inner.lock().waiting -= 1;
             }
+            if let Some(exit) = acquired {
+                self.start_refill();
+                return Ok(Lease::new(self.clone(), exit));
+            }
+            if need_refill {
+                self.start_refill();
+            }
+            if let Some(notified) = notified {
+                notified.await;
+            }
+            self.inner.lock().waiting -= 1;
         }
     }
 
-    pub fn report(&self, lease: &Lease, status: u16, body: &[u8]) {
+    pub fn report(self: &Arc<Self>, lease: &Lease, status: u16, body: &[u8]) {
         self.report_with_retry_after(lease, status, body, Duration::ZERO);
     }
 
     pub fn report_with_retry_after(
-        &self,
+        self: &Arc<Self>,
         lease: &Lease,
         status: u16,
         body: &[u8],
@@ -238,7 +257,7 @@ impl Pool {
         })
     }
 
-    pub fn fail(&self, lease: &Lease, reason: &str) {
+    pub fn fail(self: &Arc<Self>, lease: &Lease, reason: &str) {
         if reason.is_empty() {
             return;
         }
@@ -300,7 +319,7 @@ impl Pool {
                         inner.reserved.insert(key.clone());
                         inner.cooling.remove(&key);
                     }
-                    inner.active.push(old);
+                    inner.active.push(old.clone());
                     self.notify.notify_waiters();
                 }
                 drop(inner);
@@ -372,7 +391,10 @@ impl Pool {
     async fn refill(self: &Arc<Self>) {
         let (shortfall, workers) = {
             let inner = self.inner.lock();
-            let shortfall = self.desired_locked(&inner).saturating_sub(inner.active.len()).max(1);
+            let shortfall = self
+                .desired_locked(&inner)
+                .saturating_sub(inner.active.len())
+                .max(1);
             (shortfall, shortfall.min(CREATE_CONCURRENCY))
         };
         let _ = shortfall;
@@ -433,7 +455,9 @@ impl Pool {
             }
         }
         if !pause.is_zero() {
-            delay = pause.max(REFILL_RETRY_DELAY).min(super::registrar::MAX_RATE_LIMIT_PAUSE);
+            delay = pause
+                .max(REFILL_RETRY_DELAY)
+                .min(super::registrar::MAX_RATE_LIMIT_PAUSE);
             tracing::info!("OpenCode WARP registration paused for {delay:?}");
         } else if duplicates > 0 {
             let failures_so_far = {
@@ -460,7 +484,11 @@ impl Pool {
         {
             let mut inner = self.inner.lock();
             let paused = Instant::now() + delay;
-            if inner.refill_paused.map(|current| paused > current).unwrap_or(true) {
+            if inner
+                .refill_paused
+                .map(|current| paused > current)
+                .unwrap_or(true)
+            {
                 inner.refill_paused = Some(paused);
             }
         }
@@ -480,7 +508,8 @@ impl Pool {
             }
             let closed = inner.closed;
             let want_refill = !closed && self.needs_refill_locked(&inner);
-            let schedule = !closed && !inner.scaling && inner.active.len() > self.desired_locked(&inner);
+            let schedule =
+                !closed && !inner.scaling && inner.active.len() > self.desired_locked(&inner);
             if schedule {
                 inner.scaling = true;
             }
@@ -530,7 +559,11 @@ impl Pool {
         for drop in dropped {
             self.release_reservation(&drop);
             drop.retire();
-            tracing::info!("OpenCode WARP egress {} scaled down at {}", drop.id, drop.egress);
+            tracing::info!(
+                "OpenCode WARP egress {} scaled down at {}",
+                drop.id,
+                drop.egress
+            );
         }
     }
 

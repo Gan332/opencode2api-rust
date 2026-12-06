@@ -77,10 +77,8 @@ pub fn is_title_generation_request(payload: &JMap) -> bool {
                     }
                 }
             }
-            "user" => {
-                if text.starts_with(TITLE_PROMPT_V1) {
-                    matched = true;
-                }
+            "user" if text.starts_with(TITLE_PROMPT_V1) => {
+                matched = true;
             }
             _ => {}
         }
@@ -97,10 +95,9 @@ pub fn synthesize_title(payload: &JMap) -> String {
         let Some(message) = raw.as_object() else {
             continue;
         };
-        if crate::jsonutil::string_at(message, &["role"])
+        if !crate::jsonutil::string_at(message, &["role"])
             .trim()
-            .to_ascii_lowercase()
-            != "user"
+            .eq_ignore_ascii_case("user")
         {
             continue;
         }
@@ -128,12 +125,7 @@ pub fn synthesize_title(payload: &JMap) -> String {
         title = title.chars().take(TITLE_MAX_RUNES).collect();
     }
     let title = title
-        .trim_matches(|character| {
-            matches!(
-                character,
-                '"' | '\'' | ' ' | '\t' | '\r' | '\n' | '.'
-            )
-        })
+        .trim_matches(|character| matches!(character, '"' | '\'' | ' ' | '\t' | '\r' | '\n' | '.'))
         .to_string();
     if title.is_empty() {
         return DEFAULT_TITLE.to_string();

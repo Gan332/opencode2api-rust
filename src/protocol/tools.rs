@@ -244,7 +244,10 @@ pub fn custom_tool_names(payload: &Value, protocol: crate::protocol::Protocol) -
 /// Builds the opaque wire name for one client tool.
 pub fn client_tool_wire_name(name: &str, used: &mut BTreeSet<String>) -> String {
     let digest = Sha256::digest(name.as_bytes());
-    let mut clean: String = hex::encode(digest).chars().take(CLIENT_TOOL_DIGEST_LENGTH).collect();
+    let mut clean: String = hex::encode(digest)
+        .chars()
+        .take(CLIENT_TOOL_DIGEST_LENGTH)
+        .collect();
     let max = TOOL_WIRE_NAME_LIMIT.saturating_sub(CLIENT_TOOL_PREFIX.len());
     if clean.len() > max {
         clean.truncate(max);

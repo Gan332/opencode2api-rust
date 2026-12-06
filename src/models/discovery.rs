@@ -103,11 +103,17 @@ pub async fn fetch_capabilities(client: &Transport, endpoint: &str) -> Result<Ca
     result.metadata.insert(Tier::Zen, HashMap::new());
     result.metadata.insert(Tier::Go, HashMap::new());
     for (provider_id, provider) in providers {
-        let api = provider.get("api").and_then(Value::as_str).unwrap_or_default();
+        let api = provider
+            .get("api")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let Some(tier) = capability_tier(&provider_id, api) else {
             continue;
         };
-        let npm = provider.get("npm").and_then(Value::as_str).unwrap_or_default();
+        let npm = provider
+            .get("npm")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let Some(models) = provider.get("models").and_then(Value::as_object) else {
             continue;
         };
@@ -116,7 +122,11 @@ pub async fn fetch_capabilities(client: &Transport, endpoint: &str) -> Result<Ca
                 continue;
             };
             let model_id = jsonutil::first_of(
-                model.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                model
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
                 fallback_id.clone(),
             );
             let model_npm = model
@@ -159,9 +169,8 @@ pub async fn fetch_capabilities(client: &Transport, endpoint: &str) -> Result<Ca
             result.unsupported.get_mut(&tier).unwrap().remove(&model);
         }
     }
-    let empty = |tier: &Tier| {
-        result.protocols[tier].is_empty() && result.unsupported[tier].is_empty()
-    };
+    let empty =
+        |tier: &Tier| result.protocols[tier].is_empty() && result.unsupported[tier].is_empty();
     if empty(&Tier::Zen) && empty(&Tier::Go) {
         return Err(anyhow!(
             "OpenCode capability endpoint returned no Zen or Go models"
@@ -203,7 +212,10 @@ fn string_list(object: &serde_json::Map<String, Value>, key: &str) -> Vec<String
         .unwrap_or_default()
 }
 
-pub async fn fetch_protocol_docs(client: &Transport, endpoint: &str) -> Result<HashMap<String, Protocol>> {
+pub async fn fetch_protocol_docs(
+    client: &Transport,
+    endpoint: &str,
+) -> Result<HashMap<String, Protocol>> {
     let request = httpx::Request::get(endpoint.parse().context("documentation URL")?)
         .header("Accept", "text/plain, text/markdown, */*")
         .header("User-Agent", &httpx::v2_user_agent());
@@ -221,7 +233,10 @@ pub async fn fetch_protocol_docs(client: &Transport, endpoint: &str) -> Result<H
         let Some(captures) = DOC_ENDPOINT.captures(line) else {
             continue;
         };
-        let model = captures.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
+        let model = captures
+            .get(1)
+            .map(|m| m.as_str().trim())
+            .unwrap_or_default();
         if model.is_empty() || model.contains([' ', '`', '|']) {
             continue;
         }
@@ -243,7 +258,9 @@ pub async fn fetch_protocol_docs(client: &Transport, endpoint: &str) -> Result<H
 }
 
 fn capability_tier(provider_id: &str, api: &str) -> Option<Tier> {
-    let value = format!("{} {}", provider_id, api).trim().to_ascii_lowercase();
+    let value = format!("{} {}", provider_id, api)
+        .trim()
+        .to_ascii_lowercase();
     if value.contains("opencode-go") || value.contains("/go/") {
         return Some(Tier::Go);
     }

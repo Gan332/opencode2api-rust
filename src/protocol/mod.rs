@@ -26,6 +26,7 @@ impl Protocol {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "chat" => Some(Self::Chat),

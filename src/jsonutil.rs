@@ -19,7 +19,11 @@ pub fn json_opt<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
 }
 
 pub fn first_non_zero(values: &[i64]) -> i64 {
-    values.iter().copied().find(|value| *value != 0).unwrap_or(0)
+    values
+        .iter()
+        .copied()
+        .find(|value| *value != 0)
+        .unwrap_or(0)
 }
 
 /// Decodes a JSON string, returning the decoded value when it parses and the
@@ -59,7 +63,7 @@ pub fn as_slice(value: &Value) -> Vec<Value> {
     }
 }
 
-pub fn slice_at<'a>(object: &'a JMap, path: &[&str]) -> Vec<Value> {
+pub fn slice_at(object: &JMap, path: &[&str]) -> Vec<Value> {
     match any_at(object, path) {
         Some(Value::Array(items)) => items.clone(),
         _ => Vec::new(),

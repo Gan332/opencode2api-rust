@@ -15,7 +15,7 @@ pub use password::{hash_password, verify_password};
 pub use persistence::{save_atomic, save_bytes_atomic};
 pub use placeholder::{drop_placeholder_keys, is_placeholder_key};
 pub use proxy::{direct_network, parse_proxy_entry, redact_url, resolve_proxy_files};
-pub use rotation::{RotationConfig, RotationGroup, SOTA_MODELS, is_sota};
+pub use rotation::{is_sota, RotationConfig, RotationGroup, SOTA_MODELS};
 pub use secrets::{fingerprint, key_display_id, mask_value, secret_redactor, Redactor};
 pub use server_keys::ServerKeyMetadata;
 pub use tier::Tier;
@@ -82,7 +82,9 @@ impl Config {
     }
 
     pub fn log_file_path(&self, config_path: &str) -> String {
-        if self.logging.file_path.is_empty() || std::path::Path::new(&self.logging.file_path).is_absolute() {
+        if self.logging.file_path.is_empty()
+            || std::path::Path::new(&self.logging.file_path).is_absolute()
+        {
             return self.logging.file_path.clone();
         }
         std::path::Path::new(config_path)
@@ -168,8 +170,12 @@ impl WarpConfig {
         }
         self.source_ipv6 = self.source_ipv6.trim().to_string();
         if !self.source_ipv6.is_empty() {
-            let (addr, bits) = parse_ipv6_prefix(&self.source_ipv6)
-                .with_context(|| format!("warp.source_ipv6: {:?} is not an IPv6 prefix", self.source_ipv6))?;
+            let (addr, bits) = parse_ipv6_prefix(&self.source_ipv6).with_context(|| {
+                format!(
+                    "warp.source_ipv6: {:?} is not an IPv6 prefix",
+                    self.source_ipv6
+                )
+            })?;
             if bits > 64 {
                 bail!("warp.source_ipv6: {}/{} must be /64 or shorter", addr, bits);
             }
@@ -185,7 +191,10 @@ impl WarpConfig {
 fn parse_ipv6_prefix(value: &str) -> Result<(Ipv6Addr, u8)> {
     if let Some((addr, bits)) = value.split_once('/') {
         let addr = Ipv6Addr::from_str(addr.trim()).map_err(|_| anyhow!("invalid address"))?;
-        let bits: u8 = bits.trim().parse().map_err(|_| anyhow!("invalid prefix length"))?;
+        let bits: u8 = bits
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("invalid prefix length"))?;
         if bits > 128 {
             bail!("invalid prefix length");
         }
@@ -198,7 +207,11 @@ fn parse_ipv6_prefix(value: &str) -> Result<(Ipv6Addr, u8)> {
 
 fn masked_ipv6(addr: Ipv6Addr, bits: u8) -> Ipv6Addr {
     let raw = u128::from(addr);
-    let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+    let mask = if bits == 0 {
+        0
+    } else {
+        u128::MAX << (128 - bits)
+    };
     Ipv6Addr::from(raw & mask)
 }
 
@@ -248,7 +261,11 @@ impl PromptEnvironmentConfig {
             }
         }
         let platform = self.platform.trim().to_ascii_lowercase();
-        let platform = if platform == "windows" { "win32".to_string() } else { platform };
+        let platform = if platform == "windows" {
+            "win32".to_string()
+        } else {
+            platform
+        };
         match platform.as_str() {
             "" | "linux" | "darwin" | "win32" => {}
             _ => bail!("upstream.prompt_environment.platform must be linux, darwin, win32, windows, or empty"),
@@ -490,10 +507,14 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
         environment.normalize()?;
     }
     if let Some(connection) = cfg.go_oauth.as_ref() {
-        connection.validate_for_plan(crate::oauth::Plan::Go).map_err(|error| anyhow!("{error}"))?;
+        connection
+            .validate_for_plan(crate::oauth::Plan::Go)
+            .map_err(|error| anyhow!("{error}"))?;
     }
     if let Some(connection) = cfg.zen_oauth.as_ref() {
-        connection.validate_for_plan(crate::oauth::Plan::Zen).map_err(|error| anyhow!("{error}"))?;
+        connection
+            .validate_for_plan(crate::oauth::Plan::Zen)
+            .map_err(|error| anyhow!("{error}"))?;
     }
     trim_list(&mut cfg.server_keys);
     remap_server_key_metadata(&mut cfg);
@@ -534,7 +555,12 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
     if cfg.first_enabled_server_key().is_empty() {
         bail!("at least one server key must remain enabled");
     }
-    if !cfg.anonymous && cfg.zen_keys.is_empty() && cfg.go_keys.is_empty() && cfg.zen_oauth.is_none() && cfg.go_oauth.is_none() {
+    if !cfg.anonymous
+        && cfg.zen_keys.is_empty()
+        && cfg.go_keys.is_empty()
+        && cfg.zen_oauth.is_none()
+        && cfg.go_oauth.is_none()
+    {
         bail!("zen_keys or go_keys must contain at least one upstream key unless anonymous is enabled");
     }
     if cfg.retry.max_attempts < 1 {
@@ -569,7 +595,9 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
         bail!("performance values must be positive (max_conns_per_host may be zero for unlimited)");
     }
     if perf.attempt_timeout_seconds < 0 {
-        bail!("performance.attempt_timeout_seconds must not be negative (0 keeps the retry timeout)");
+        bail!(
+            "performance.attempt_timeout_seconds must not be negative (0 keeps the retry timeout)"
+        );
     }
     if perf.first_event_timeout_seconds < 0 || perf.first_event_timeout_seconds > 86400 {
         bail!("performance.first_event_timeout_seconds must be between 0 and 86400 (0 disables the first-event timeout)");
@@ -580,7 +608,10 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
     if perf.free_tier_block_seconds < 0 {
         bail!("performance.free_tier_block_seconds must not be negative (0 uses the built-in cool-down)");
     }
-    if !matches!(cfg.logging.level.as_str(), "debug" | "info" | "warn" | "error") {
+    if !matches!(
+        cfg.logging.level.as_str(),
+        "debug" | "info" | "warn" | "error"
+    ) {
         bail!("logging.level must be debug, info, warn, or error");
     }
     if cfg.logging.ring_size < 100 || cfg.logging.ring_size > 50000 {
@@ -616,7 +647,10 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
             bail!("invalid proxy URL {:?}", redact_url(&raw));
         }
         let scheme = parsed.map(|url| url.scheme().to_ascii_lowercase());
-        if !matches!(scheme.as_deref(), Some("http" | "https" | "socks5" | "socks5h")) {
+        if !matches!(
+            scheme.as_deref(),
+            Some("http" | "https" | "socks5" | "socks5h")
+        ) {
             bail!("unsupported proxy scheme {:?}", scheme.unwrap_or_default());
         }
     }
@@ -626,7 +660,11 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
     normalize_model_aliases(&mut cfg)?;
     for (model, protocol) in &cfg.models.protocols {
         if model.is_empty() || Protocol::from_str(protocol).is_none() {
-            bail!("models.protocols contains invalid mapping {:?}: {:?}", model, protocol);
+            bail!(
+                "models.protocols contains invalid mapping {:?}: {:?}",
+                model,
+                protocol
+            );
         }
     }
     normalize_reasoning(&mut cfg)?;
@@ -656,12 +694,11 @@ fn validate_effort(name: &str, value: &str) -> Result<()> {
     }
 }
 
-
 fn normalize_model_aliases(cfg: &mut Config) -> Result<()> {
     if cfg.models.aliases.is_empty() {
         return Ok(());
     }
-    let mut aliases = BTreeMap::new();
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     for (public, model) in &cfg.models.aliases {
         if public.chars().any(char::is_control) || model.chars().any(char::is_control) {
             bail!("models.aliases must contain nonempty model names without control characters");
@@ -687,12 +724,18 @@ fn normalize_model_aliases(cfg: &mut Config) -> Result<()> {
     }
     let mut known: std::collections::HashSet<String> = aliases.values().cloned().collect();
     known.extend(cfg.models.protocols.keys().cloned());
-    for connection in [cfg.go_oauth.as_ref(), cfg.zen_oauth.as_ref()].into_iter().flatten() {
+    for connection in [cfg.go_oauth.as_ref(), cfg.zen_oauth.as_ref()]
+        .into_iter()
+        .flatten()
+    {
         known.extend(connection.routes.keys().cloned());
     }
     for (public, model) in &aliases {
         if public != model && known.contains(public) {
-            bail!("models.aliases public name {:?} shadows an upstream model ID", public);
+            bail!(
+                "models.aliases public name {:?} shadows an upstream model ID",
+                public
+            );
         }
     }
     cfg.models.aliases = aliases;
@@ -744,10 +787,16 @@ fn normalize_proxy_bindings(cfg: &mut Config) -> Result<()> {
         let trimmed_key = key_ref.trim();
         let trimmed_proxy = proxy_ref.trim();
         let Some(fp) = key_map.get(trimmed_key) else {
-            bail!("proxy_bindings contains reference to unknown key {:?}", mask_value(trimmed_key));
+            bail!(
+                "proxy_bindings contains reference to unknown key {:?}",
+                mask_value(trimmed_key)
+            );
         };
         let Some(canonical_proxy) = known_proxies.get(trimmed_proxy) else {
-            bail!("proxy_bindings references unknown proxy {:?}", redact_url(trimmed_proxy));
+            bail!(
+                "proxy_bindings references unknown proxy {:?}",
+                redact_url(trimmed_proxy)
+            );
         };
         normalized.insert(fp.clone(), canonical_proxy.clone());
     }

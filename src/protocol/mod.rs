@@ -17,6 +17,15 @@ impl Protocol {
         true
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Responses => "responses",
+            Self::Anthropic => "anthropic",
+            Self::SystemOne => "systemone",
+        }
+    }
+
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "chat" => Some(Self::Chat),
@@ -49,4 +58,13 @@ pub struct Usage {
     pub reasoning: i64,
 }
 
+pub mod bridge;
+pub mod content;
 pub mod errors;
+pub mod model;
+pub mod request;
+pub mod response;
+pub mod rotation_stream;
+pub mod stream;
+pub mod stream_resume;
+pub mod tools;

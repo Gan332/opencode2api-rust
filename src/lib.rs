@@ -6,6 +6,7 @@ pub mod httpx;
 pub mod identity;
 pub mod jsonutil;
 pub mod models;
+pub mod oauth;
 pub mod protocol;
 pub mod rotation;
 pub mod telemetry;

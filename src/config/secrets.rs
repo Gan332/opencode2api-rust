@@ -22,7 +22,7 @@ pub fn fingerprint(value: &str) -> String {
 pub fn key_display_id(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     if chars.len() <= 5 {
-        return value.to_string();
+        return fingerprint(value);
     }
     chars[chars.len() - 5..].iter().collect()
 }
@@ -42,6 +42,14 @@ impl Redactor {
         values.extend(cfg.server_keys.iter().cloned());
         values.extend(cfg.zen_keys.iter().cloned());
         values.extend(cfg.go_keys.iter().cloned());
+        for connection in [cfg.go_oauth.as_ref(), cfg.zen_oauth.as_ref()].into_iter().flatten() {
+            values.push(connection.credential.access_token.clone());
+            values.push(connection.credential.refresh_token.clone());
+            values.push(connection.credential.organization_id.clone());
+            if !connection.proxy.is_empty() {
+                values.push(connection.proxy.clone());
+            }
+        }
         if !cfg.webui.password.is_empty() {
             values.push(cfg.webui.password.clone());
         }

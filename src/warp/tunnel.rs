@@ -1,0 +1,812 @@
+//! Userspace WireGuard datapath for a single WARP exit.
+//!
+//! boringtun owns the WireGuard handshake and packet crypto, smoltcp runs a
+//! TCP/IP stack over the decapsulated packets, and a local SOCKS5 proxy exposes
+//! the exit to an ordinary HTTP client.
+
+use anyhow::{anyhow, bail, Result};
+use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
+use parking_lot::Mutex;
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
+use std::thread::JoinHandle;
+use std::time::Duration as StdDuration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+const MTU: usize = 1280;
+const TCP_RX_BUFFER: usize = 256 * 1024;
+const TCP_TX_BUFFER: usize = 256 * 1024;
+const TICK: StdDuration = StdDuration::from_millis(2);
+
+/// A TCP stream carried by the userspace WARP stack.
+pub struct WarpStream {
+    read_rx: UnboundedReceiver<Vec<u8>>,
+    write_tx: UnboundedSender<Vec<u8>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl WarpStream {
+    fn new(read_rx: UnboundedReceiver<Vec<u8>>, write_tx: UnboundedSender<Vec<u8>>) -> Self {
+        Self {
+            read_rx,
+            write_tx,
+            pending: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl AsyncRead for WarpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if self.offset < self.pending.len() {
+                let available = &self.pending[self.offset..];
+                let take = available.len().min(buf.remaining());
+                buf.put_slice(&available[..take]);
+                self.offset += take;
+                if self.offset >= self.pending.len() {
+                    self.pending.clear();
+                    self.offset = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            match self.read_rx.poll_recv(cx) {
+                Poll::Ready(Some(data)) => {
+                    self.pending = data;
+                    self.offset = 0;
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for WarpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match self.write_tx.send(buf.to_vec()) {
+            Ok(()) => Poll::Ready(Ok(buf.len())),
+            Err(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "WARP stream is closed",
+            ))),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+enum Command {
+    Dial {
+        address: SocketAddr,
+        reply: tokio::sync::oneshot::Sender<Result<WarpStream>>,
+    },
+    SetEndpoint(SocketAddr),
+    Shutdown,
+}
+
+struct Conn {
+    handle: SocketHandle,
+    read_tx: UnboundedSender<Vec<u8>>,
+    write_rx: UnboundedReceiver<Vec<u8>>,
+    closing: bool,
+}
+
+/// Owns the tunnel thread and the local SOCKS5 listener.
+pub struct Tunnel {
+    commands: mpsc::Sender<Command>,
+    alive: Arc<AtomicBool>,
+    socks_addr: SocketAddr,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Tunnel {
+    pub async fn spawn(
+        private_key: [u8; 32],
+        peer_key: [u8; 32],
+        local_v4: Option<Ipv4Addr>,
+        local_v6: Option<Ipv6Addr>,
+        source: Option<Ipv6Addr>,
+        initial_peer: SocketAddr,
+    ) -> Result<Arc<Self>> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|error| anyhow!("bind WARP SOCKS5 listener: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| anyhow!("configure WARP SOCKS5 listener: {error}"))?;
+        let socks_addr = listener
+            .local_addr()
+            .map_err(|error| anyhow!("read WARP SOCKS5 address: {error}"))?;
+        let (command_tx, command_rx) = mpsc::channel::<Command>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+        let alive_thread = alive.clone();
+        let join = std::thread::Builder::new()
+            .name("warp-tunnel".to_string())
+            .spawn(move || {
+                let result = run_tunnel(
+                    private_key,
+                    peer_key,
+                    local_v4,
+                    local_v6,
+                    source,
+                    initial_peer,
+                    command_rx,
+                    alive_thread,
+                );
+                let _ = ready_tx.send(result.map(|_| ()));
+            })
+            .map_err(|error| anyhow!("start WARP tunnel thread: {error}"))?;
+        let ready = tokio::task::spawn_blocking(move || {
+            ready_rx.recv_timeout(StdDuration::from_secs(5))
+        })
+        .await
+        .map_err(|error| anyhow!("join WARP startup: {error}"))?;
+        match ready {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                alive.store(false, Ordering::Relaxed);
+                bail!("{error}");
+            }
+            Err(_) => {
+                alive.store(false, Ordering::Relaxed);
+                bail!("WARP tunnel did not start");
+            }
+        }
+        let tunnel = Arc::new(Self {
+            commands: command_tx,
+            alive,
+            socks_addr,
+            join: Mutex::new(Some(join)),
+        });
+        let weak = Arc::downgrade(&tunnel);
+        let runtime = tokio::net::TcpListener::from_std(listener)
+            .map_err(|error| anyhow!("adopt WARP SOCKS5 listener: {error}"))?;
+        tokio::spawn(async move {
+            socks_accept_loop(runtime, weak).await;
+        });
+        Ok(tunnel)
+    }
+
+    pub fn socks_addr(&self) -> SocketAddr {
+        self.socks_addr
+    }
+
+    pub fn socks_url(&self) -> String {
+        format!("socks5h://{}", self.socks_addr)
+    }
+
+    pub fn set_endpoint(&self, address: SocketAddr) {
+        let _ = self.commands.send(Command::SetEndpoint(address));
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    pub async fn dial_str(&self, address: &str) -> Result<WarpStream> {
+        let target: SocketAddr = address
+            .parse()
+            .map_err(|_| anyhow!("invalid WARP dial target {address:?}"))?;
+        self.dial(target).await
+    }
+
+    pub async fn dial(&self, address: SocketAddr) -> Result<WarpStream> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(Command::Dial {
+                address,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("WARP tunnel is closed"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("WARP tunnel dropped the dial request"))?
+    }
+
+    pub fn close(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(join) = self.join.lock().take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(join) = self.join.get_mut().take() {
+            let _ = join.join();
+        }
+    }
+}
+
+struct UdpEndpoints {
+    v4: Option<Rc<UdpSocket>>,
+    v6: Option<Rc<UdpSocket>>,
+}
+
+impl UdpEndpoints {
+    fn bind(source: Option<Ipv6Addr>) -> Result<Self> {
+        let v4 = bind_udp((Ipv4Addr::UNSPECIFIED, 0).into());
+        let v6 = match source {
+            Some(address) => bind_udp((address, 0).into()),
+            None => bind_udp((Ipv6Addr::UNSPECIFIED, 0).into()),
+        };
+        if v4.is_none() && v6.is_none() {
+            bail!("could not open a UDP socket for WARP");
+        }
+        Ok(Self {
+            v4: v4.map(Rc::new),
+            v6: v6.map(Rc::new),
+        })
+    }
+
+    fn socket_for(&self, peer: SocketAddr) -> Option<Rc<UdpSocket>> {
+        if peer.is_ipv4() {
+            self.v4.clone().or_else(|| self.v6.clone())
+        } else {
+            self.v6.clone().or_else(|| self.v4.clone())
+        }
+    }
+
+    fn receive(&self, buffer: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        for socket in [self.v4.as_ref(), self.v6.as_ref()].into_iter().flatten() {
+            match socket.recv_from(buffer) {
+                Ok((size, address)) => return Some((size, address)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(_) => continue,
+            }
+        }
+        None
+    }
+}
+
+fn bind_udp(address: SocketAddr) -> Option<UdpSocket> {
+    let socket = UdpSocket::bind(address).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    Some(socket)
+}
+
+struct QueueRxToken {
+    packet: Vec<u8>,
+}
+
+impl RxToken for QueueRxToken {
+    fn consume<R, F>(mut self, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        f(&mut self.packet)
+    }
+}
+
+struct WarpTxToken {
+    tunn: Rc<RefCell<Tunn>>,
+    udp: Option<Rc<UdpSocket>>,
+    peer: SocketAddr,
+}
+
+impl TxToken for WarpTxToken {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut packet = vec![0u8; len];
+        let result = f(&mut packet);
+        let capacity = len.max(160) + 64;
+        let mut output = vec![0u8; capacity];
+        let tunn_result = self.tunn.borrow_mut().encapsulate(&packet, &mut output);
+        if let TunnResult::WriteToNetwork(datagram) = tunn_result {
+            if let Some(udp) = self.udp.as_ref() {
+                let _ = udp.send_to(datagram, self.peer);
+            }
+        }
+        result
+    }
+}
+
+struct WarpTunnelDevice {
+    queue: VecDeque<Vec<u8>>,
+    tunn: Rc<RefCell<Tunn>>,
+    udp: UdpEndpoints,
+    peer: SocketAddr,
+}
+
+impl WarpTunnelDevice {
+    fn inject(&mut self, datagram: &[u8], source: SocketAddr) {
+        let tunn = self.tunn.clone();
+        let mut output = vec![0u8; MTU + 256];
+        let mut borrow = tunn.borrow_mut();
+        let result = borrow.decapsulate(Some(source.ip()), datagram, &mut output);
+        let mut outgoing = Vec::new();
+        Self::collect(result, &mut self.queue, &mut outgoing);
+        loop {
+            let mut output = vec![0u8; MTU + 256];
+            let result = borrow.decapsulate(None, &[], &mut output);
+            match result {
+                TunnResult::WriteToNetwork(packet) => outgoing.push(packet.to_vec()),
+                TunnResult::WriteToTunnelV4(packet, _) => self.queue.push_back(packet.to_vec()),
+                TunnResult::WriteToTunnelV6(packet, _) => self.queue.push_back(packet.to_vec()),
+                TunnResult::Done | TunnResult::Err(_) => break,
+            }
+        }
+        drop(borrow);
+        for packet in outgoing {
+            self.send_datagram(&packet);
+        }
+    }
+
+    fn collect(
+        result: TunnResult<'_>,
+        queue: &mut VecDeque<Vec<u8>>,
+        outgoing: &mut Vec<Vec<u8>>,
+    ) {
+        match result {
+            TunnResult::WriteToNetwork(packet) => outgoing.push(packet.to_vec()),
+            TunnResult::WriteToTunnelV4(packet, _) => queue.push_back(packet.to_vec()),
+            TunnResult::WriteToTunnelV6(packet, _) => queue.push_back(packet.to_vec()),
+            TunnResult::Done | TunnResult::Err(_) => {}
+        }
+    }
+
+    fn update_timers(&mut self) {
+        let tunn = self.tunn.clone();
+        let mut borrow = tunn.borrow_mut();
+        let mut outgoing = Vec::new();
+        loop {
+            let mut output = vec![0u8; MTU + 256];
+            match borrow.update_timers(&mut output) {
+                TunnResult::WriteToNetwork(packet) => outgoing.push(packet.to_vec()),
+                _ => break,
+            }
+        }
+        drop(borrow);
+        for packet in outgoing {
+            self.send_datagram(&packet);
+        }
+    }
+
+    fn send_datagram(&self, datagram: &[u8]) {
+        if let Some(udp) = self.udp.socket_for(self.peer) {
+            let _ = udp.send_to(datagram, self.peer);
+        }
+    }
+
+    fn set_peer(&mut self, peer: SocketAddr) {
+        self.peer = peer;
+    }
+}
+
+impl Device for WarpTunnelDevice {
+    type RxToken<'a> = QueueRxToken where Self: 'a;
+    type TxToken<'a> = WarpTxToken where Self: 'a;
+
+    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let packet = self.queue.pop_front()?;
+        let udp = self.udp.socket_for(self.peer);
+        Some((
+            QueueRxToken { packet },
+            WarpTxToken {
+                tunn: self.tunn.clone(),
+                udp,
+                peer: self.peer,
+            },
+        ))
+    }
+
+    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        let udp = self.udp.socket_for(self.peer);
+        Some(WarpTxToken {
+            tunn: self.tunn.clone(),
+            udp,
+            peer: self.peer,
+        })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        DeviceCapabilities {
+            medium: Medium::Ip,
+            max_transmission_unit: MTU,
+            max_burst_size: None,
+            checksum: ChecksumCapabilities::default(),
+        }
+    }
+}
+
+fn smol_now() -> SmolInstant {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0);
+    SmolInstant::from_millis(millis)
+}
+
+struct StackState {
+    interface: Interface,
+    device: WarpTunnelDevice,
+    sockets: SocketSet<'static>,
+    next_id: u64,
+    conns: HashMap<u64, Conn>,
+    dials: Vec<(SocketAddr, tokio::sync::oneshot::Sender<Result<WarpStream>>)>,
+}
+
+fn run_tunnel(
+    private: [u8; 32],
+    peer: [u8; 32],
+    local_v4: Option<Ipv4Addr>,
+    local_v6: Option<Ipv6Addr>,
+    source: Option<Ipv6Addr>,
+    initial_peer: SocketAddr,
+    commands: mpsc::Receiver<Command>,
+    alive: Arc<AtomicBool>,
+) -> Result<()> {
+    let tunn = Tunn::new(
+        StaticSecret::from(private),
+        PublicKey::from(peer),
+        None,
+        Some(25),
+        0,
+        None,
+    )
+    .map_err(|error| anyhow!("create WARP WireGuard tunnel: {error}"))?;
+    let udp = UdpEndpoints::bind(source)?;
+    let mut device = WarpTunnelDevice {
+        queue: VecDeque::new(),
+        tunn: Rc::new(RefCell::new(tunn)),
+        udp,
+        peer: initial_peer,
+    };
+    let mut config = IfaceConfig::new(HardwareAddress::Ip);
+    config.random_seed = random_u64();
+    let mut interface = Interface::new(config, &mut device, smol_now());
+    interface.update_ip_addrs(|addresses| {
+        if let Some(address) = local_v4 {
+            let _ = addresses.push(IpCidr::new(IpAddress::Ipv4(address.into()), 32));
+        }
+        if let Some(address) = local_v6 {
+            let _ = addresses.push(IpCidr::new(IpAddress::Ipv6(address.into()), 128));
+        }
+    });
+    let mut state = StackState {
+        interface,
+        device,
+        sockets: SocketSet::new(Vec::new()),
+        next_id: 1,
+        conns: HashMap::new(),
+        dials: Vec::new(),
+    };
+    let mut buffer = vec![0u8; 65535];
+    let mut last_tick = std::time::Instant::now();
+    while alive.load(Ordering::Relaxed) {
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Dial { address, reply }) => state.dials.push((address, reply)),
+                Ok(Command::SetEndpoint(address)) => state.device.set_peer(address),
+                Ok(Command::Shutdown) => return Ok(()),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        while let Some((size, source)) = state.device.udp.receive(&mut buffer) {
+            let datagram = buffer[..size].to_vec();
+            state.device.inject(&datagram, source);
+        }
+        if last_tick.elapsed() >= StdDuration::from_millis(100) {
+            last_tick = std::time::Instant::now();
+            state.device.update_timers();
+        }
+        service_dials(&mut state);
+        let now = smol_now();
+        state.interface.poll(now, &mut state.device, &mut state.sockets);
+        service_conns(&mut state);
+        std::thread::sleep(TICK);
+    }
+    Ok(())
+}
+
+fn service_dials(state: &mut StackState) {
+    let pending = std::mem::take(&mut state.dials);
+    for (address, reply) in pending {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUFFER]),
+            tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUFFER]),
+        );
+        let local_port = 20000 + (random_u16() % 40000);
+        let result = socket.connect(
+            state.interface.context(),
+            smoltcp::wire::IpEndpoint::new(ip_address(address.ip()), address.port()),
+            local_port,
+        );
+        if let Err(error) = result {
+            let _ = reply.send(Err(anyhow!("connect WARP TCP socket: {error:?}")));
+            continue;
+        }
+        let handle = state.sockets.add(socket);
+        let (read_tx, read_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (write_tx, write_rx) = tokio::sync::mpsc::unbounded_channel();
+        let id = state.next_id;
+        state.next_id += 1;
+        state.conns.insert(
+            id,
+            Conn {
+                handle,
+                read_tx,
+                write_rx,
+                closing: false,
+            },
+        );
+        let _ = reply.send(Ok(WarpStream::new(read_rx, write_tx)));
+    }
+}
+
+fn service_conns(state: &mut StackState) {
+    let ids: Vec<u64> = state.conns.keys().copied().collect();
+    let mut finished = Vec::new();
+    for id in ids {
+        let Some(conn) = state.conns.get_mut(&id) else {
+            continue;
+        };
+        let socket = state.sockets.get_mut::<tcp::Socket>(conn.handle);
+        if socket.can_recv() {
+            loop {
+                if !socket.can_recv() {
+                    break;
+                }
+                let mut chunk = vec![0u8; 32 * 1024];
+                match socket.recv_slice(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(size) => {
+                        chunk.truncate(size);
+                        if conn.read_tx.send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if !conn.closing && socket.may_send() {
+            loop {
+                match conn.write_rx.try_recv() {
+                    Ok(chunk) => {
+                        let mut offset = 0;
+                        while offset < chunk.len() {
+                            match socket.send_slice(&chunk[offset..]) {
+                                Ok(0) => break,
+                                Ok(size) => offset += size,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        conn.closing = true;
+                        break;
+                    }
+                }
+            }
+            if conn.closing {
+                socket.close();
+            }
+        }
+        if !socket.is_open()
+            && !matches!(socket.state(), tcp::State::SynSent | tcp::State::SynReceived)
+        {
+            finished.push(id);
+        }
+    }
+    for id in finished {
+        if let Some(conn) = state.conns.remove(&id) {
+            state.sockets.remove(conn.handle);
+        }
+    }
+}
+
+async fn socks_accept_loop(listener: tokio::net::TcpListener, tunnel: Weak<Tunnel>) {
+    loop {
+        let accepted = listener.accept().await;
+        let Ok((stream, _)) = accepted else {
+            break;
+        };
+        let Some(tunnel) = tunnel.upgrade() else {
+            break;
+        };
+        tokio::spawn(async move {
+            let _ = handle_socks(stream, tunnel).await;
+        });
+    }
+}
+
+async fn handle_socks(mut client: tokio::net::TcpStream, tunnel: Arc<Tunnel>) -> Result<()> {
+    let mut header = [0u8; 2];
+    client.read_exact(&mut header).await?;
+    if header[0] != 5 {
+        bail!("unsupported SOCKS version");
+    }
+    let mut methods = vec![0u8; header[1] as usize];
+    client.read_exact(&mut methods).await?;
+    client.write_all(&[5, 0]).await?;
+    let mut request = [0u8; 4];
+    client.read_exact(&mut request).await?;
+    if request[0] != 5 || request[1] != 1 {
+        bail!("unsupported SOCKS command");
+    }
+    let address = match request[3] {
+        1 => {
+            let mut octets = [0u8; 4];
+            client.read_exact(&mut octets).await?;
+            IpAddr::V4(Ipv4Addr::from(octets))
+        }
+        3 => {
+            let mut length = [0u8; 1];
+            client.read_exact(&mut length).await?;
+            let mut name = vec![0u8; length[0] as usize];
+            client.read_exact(&mut name).await?;
+            let name = String::from_utf8_lossy(&name).to_string();
+            let mut port = [0u8; 2];
+            client.read_exact(&mut port).await?;
+            let port = u16::from_be_bytes(port);
+            let mut resolved = tokio::net::lookup_host((name.as_str(), port)).await?;
+            let address = resolved
+                .next()
+                .ok_or_else(|| anyhow!("resolve SOCKS5 target"))?;
+            client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            let mut remote = tunnel.dial(address).await?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+            return Ok(());
+        }
+        4 => {
+            let mut octets = [0u8; 16];
+            client.read_exact(&mut octets).await?;
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        _ => bail!("unsupported SOCKS address type"),
+    };
+    let mut port = [0u8; 2];
+    client.read_exact(&mut port).await?;
+    let port = u16::from_be_bytes(port);
+    let target = SocketAddr::new(address, port);
+    let mut remote = tunnel.dial(target).await?;
+    client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    Ok(())
+}
+
+fn ip_address(value: IpAddr) -> IpAddress {
+    match value {
+        IpAddr::V4(address) => IpAddress::Ipv4(address.into()),
+        IpAddr::V6(address) => IpAddress::Ipv6(address.into()),
+    }
+}
+
+fn random_u16() -> u16 {
+    use rand::Rng;
+    rand::thread_rng().gen()
+}
+
+fn random_u64() -> u64 {
+    use rand::Rng;
+    rand::thread_rng().gen()
+}
+
+/// Reads the tunnel's public egress address from the Cloudflare trace endpoint.
+pub async fn probe_trace(
+    tunnel: &Tunnel,
+    address: SocketAddr,
+    server_name: &str,
+) -> Result<IpAddr> {
+    let stream = tunnel.dial(address).await?;
+    let config = crate::httpx::bun::bun_tls_config()?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let server: rustls_pki_types::ServerName<'static> = server_name
+        .to_string()
+        .try_into()
+        .map_err(|_| anyhow!("invalid WARP probe server name"))?;
+    let mut tls = connector
+        .connect(server, stream)
+        .await
+        .map_err(|error| anyhow!("WARP probe TLS handshake failed: {error}"))?;
+    let host = address.ip().to_string();
+    let host = if address.ip().is_ipv6() {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let request = format!(
+        "GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host}\r\nUser-Agent: opencode2api\r\nAccept: text/plain\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes()).await?;
+    tls.flush().await?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let size = tls.read(&mut chunk).await?;
+        if size == 0 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..size]);
+        if response.len() > 128 * 1024 {
+            break;
+        }
+    }
+    parse_trace(&response).map_err(|error| anyhow!("WARP probe: {error}"))
+}
+
+pub fn parse_trace(response: &[u8]) -> Result<IpAddr> {
+    let text = String::from_utf8_lossy(response);
+    let body = match text.find("\r\n\r\n") {
+        Some(index) => &text[index + 4..],
+        None => match text.find("\n\n") {
+            Some(index) => &text[index + 2..],
+            None => text.as_ref(),
+        },
+    };
+    let mut raw_ip = String::new();
+    let mut warp_enabled = false;
+    for line in body.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "ip" => raw_ip = value.trim().to_string(),
+            "warp" => warp_enabled = value.trim() == "on",
+            _ => {}
+        }
+    }
+    if !warp_enabled {
+        return Err(anyhow!("Cloudflare trace reports warp=off"));
+    }
+    let address: IpAddr = raw_ip
+        .parse()
+        .map_err(|_| anyhow!("invalid trace IP {raw_ip:?}"))?;
+    let public = match address {
+        IpAddr::V4(addr) => !(addr.is_private() || addr.is_loopback() || addr.is_link_local()),
+        IpAddr::V6(addr) => {
+            !(addr.is_loopback()
+                || addr.is_unique_local()
+                || addr.is_unicast_link_local()
+                || addr.is_unspecified())
+        }
+    };
+    if !public {
+        return Err(anyhow!("trace returned non-public address {address}"));
+    }
+    Ok(address)
+}

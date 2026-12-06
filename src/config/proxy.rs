@@ -6,10 +6,19 @@ use std::collections::HashSet;
 use std::path::Path;
 use url::Url;
 
+pub fn direct_network(raw: &str) -> &'static str {
+    match raw.trim() {
+        "direct" => "tcp",
+        "direct4" => "tcp4",
+        "direct6" => "tcp6",
+        _ => "",
+    }
+}
+
 /// Splits an optional rotating-pool marker from a configured proxy string.
 pub fn parse_proxy_entry(raw: &str) -> (String, bool) {
     let mut trimmed = raw.trim().to_string();
-    if trimmed.is_empty() || trimmed == "direct" {
+    if trimmed.is_empty() || !direct_network(&trimmed).is_empty() {
         return (trimmed, false);
     }
     let mut pool = false;
@@ -42,6 +51,9 @@ pub fn parse_proxy_entry(raw: &str) -> (String, bool) {
 }
 
 pub fn redact_url(raw: &str) -> String {
+    if !direct_network(raw).is_empty() {
+        return raw.trim().to_string();
+    }
     let (clean, pool) = parse_proxy_entry(raw);
     let source = if clean.is_empty() { raw } else { &clean };
     let Ok(mut url) = Url::parse(source) else {

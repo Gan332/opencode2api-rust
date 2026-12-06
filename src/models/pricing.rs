@@ -297,7 +297,9 @@ impl PricingRegistry {
             return Err(std::io::ErrorKind::NotFound.into());
         }
         let data = std::fs::read(&self.cache_path)?;
-        let cache: ModelMetadataCache = serde_json::from_slice(&data)?;
+        let cache: ModelMetadataCache = serde_json::from_slice(&data).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+        })?;
         let Some(updated_at) = cache.updated_at else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

@@ -10,11 +10,11 @@ mod secrets;
 mod server_keys;
 mod tier;
 
-pub use json::strip_json_comments;
+pub use json::{migrate_oauth_fields, strip_json_comments};
 pub use password::{hash_password, verify_password};
 pub use persistence::{save_atomic, save_bytes_atomic};
 pub use placeholder::{drop_placeholder_keys, is_placeholder_key};
-pub use proxy::{parse_proxy_entry, redact_url, resolve_proxy_files};
+pub use proxy::{direct_network, parse_proxy_entry, redact_url, resolve_proxy_files};
 pub use rotation::{RotationConfig, RotationGroup, SOTA_MODELS, is_sota};
 pub use secrets::{fingerprint, key_display_id, mask_value, secret_redactor, Redactor};
 pub use server_keys::ServerKeyMetadata;
@@ -39,7 +39,10 @@ pub struct Config {
     pub server_key_metadata: BTreeMap<String, ServerKeyMetadata>,
     pub zen_keys: Vec<String>,
     pub go_keys: Vec<String>,
+    pub go_oauth: Option<crate::oauth::Connection>,
+    pub zen_oauth: Option<crate::oauth::Connection>,
     pub anonymous: bool,
+    pub keys_direct: bool,
     pub warp: WarpConfig,
     pub proxies: Vec<String>,
     pub proxyfile: String,
@@ -78,12 +81,38 @@ impl Config {
         self.effective_proxies.clear();
     }
 
+    pub fn log_file_path(&self, config_path: &str) -> String {
+        if self.logging.file_path.is_empty() || std::path::Path::new(&self.logging.file_path).is_absolute() {
+            return self.logging.file_path.clone();
+        }
+        std::path::Path::new(config_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(&self.logging.file_path)
+            .display()
+            .to_string()
+    }
+
     pub fn server_key_enabled(&self, key: &str) -> bool {
         !self
             .server_key_metadata
             .get(&fingerprint(key))
             .map(|item| item.disabled)
             .unwrap_or(false)
+    }
+
+    pub fn resolve_model(&self, model: &str) -> String {
+        if let Some(target) = self.models.aliases.get(model) {
+            return target.clone();
+        }
+        if self.models.strip_free_suffix {
+            if let Some(stripped) = model.strip_suffix("-free") {
+                if !stripped.is_empty() {
+                    return stripped.to_string();
+                }
+            }
+        }
+        model.to_string()
     }
 
     pub fn first_enabled_server_key(&self) -> String {
@@ -109,6 +138,7 @@ pub struct WarpConfig {
     pub pool_size: i64,
     pub stack: String,
     pub source_ipv6: String,
+    pub proxy_fallback: bool,
 }
 
 impl Default for WarpConfig {
@@ -118,6 +148,7 @@ impl Default for WarpConfig {
             pool_size: 2,
             stack: "ipv6".to_string(),
             source_ipv6: String::new(),
+            proxy_fallback: false,
         }
     }
 }
@@ -177,6 +208,7 @@ pub struct UpstreamConfig {
     pub zen: String,
     pub go: String,
     pub anonymous: String,
+    pub prompt_environment: Option<PromptEnvironmentConfig>,
 }
 
 impl Default for UpstreamConfig {
@@ -185,7 +217,46 @@ impl Default for UpstreamConfig {
             zen: "https://opencode.ai/zen".to_string(),
             go: "https://opencode.ai/zen/go".to_string(),
             anonymous: "https://opencode.ai/inference".to_string(),
+            prompt_environment: None,
         }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PromptEnvironmentConfig {
+    pub working_directory: String,
+    pub workspace_root: String,
+    pub platform: String,
+    pub is_git_repo: Option<bool>,
+}
+
+impl PromptEnvironmentConfig {
+    pub fn normalize(&mut self) -> Result<()> {
+        for (name, value) in [
+            ("working_directory", self.working_directory.as_str()),
+            ("workspace_root", self.workspace_root.as_str()),
+        ] {
+            if value.chars().any(|character| {
+                character.is_control()
+                    || character == '\u{2028}'
+                    || character == '\u{2029}'
+                    || character == '<'
+                    || character == '>'
+            }) {
+                bail!("upstream.prompt_environment.{name} must not contain control characters, line separators, or angle brackets");
+            }
+        }
+        let platform = self.platform.trim().to_ascii_lowercase();
+        let platform = if platform == "windows" { "win32".to_string() } else { platform };
+        match platform.as_str() {
+            "" | "linux" | "darwin" | "win32" => {}
+            _ => bail!("upstream.prompt_environment.platform must be linux, darwin, win32, windows, or empty"),
+        }
+        self.platform = platform;
+        self.working_directory = self.working_directory.trim().to_string();
+        self.workspace_root = self.workspace_root.trim().to_string();
+        Ok(())
     }
 }
 
@@ -194,6 +265,9 @@ impl Default for UpstreamConfig {
 pub struct RetryConfig {
     pub max_attempts: i64,
     pub timeout_seconds: i64,
+    pub stream_resume_enabled: bool,
+    pub stream_resume_max_attempts: i64,
+    pub stream_resume_timeout: i64,
 }
 
 impl Default for RetryConfig {
@@ -201,6 +275,9 @@ impl Default for RetryConfig {
         Self {
             max_attempts: 3,
             timeout_seconds: 300,
+            stream_resume_enabled: false,
+            stream_resume_max_attempts: 1,
+            stream_resume_timeout: 60,
         }
     }
 }
@@ -210,6 +287,8 @@ impl Default for RetryConfig {
 pub struct ModelsConfig {
     pub refresh_seconds: i64,
     pub protocols: BTreeMap<String, String>,
+    pub aliases: BTreeMap<String, String>,
+    pub strip_free_suffix: bool,
     pub free_only: bool,
     pub active_probes: bool,
     pub anonymous_backoff: Option<AnonymousBackoffConfig>,
@@ -261,6 +340,7 @@ impl AnonymousBackoffConfig {
 pub struct LoggingConfig {
     pub level: String,
     pub ring_size: i64,
+    pub file_path: String,
     pub dump_request_bodies: bool,
 }
 
@@ -269,6 +349,7 @@ impl Default for LoggingConfig {
         Self {
             level: "info".to_string(),
             ring_size: 2000,
+            file_path: String::new(),
             dump_request_bodies: false,
         }
     }
@@ -351,7 +432,10 @@ fn default_config() -> Config {
         server_key_metadata: BTreeMap::new(),
         zen_keys: Vec::new(),
         go_keys: Vec::new(),
+        go_oauth: None,
+        zen_oauth: None,
         anonymous: false,
+        keys_direct: false,
         warp: WarpConfig::default(),
         proxies: Vec::new(),
         proxyfile: String::new(),
@@ -373,6 +457,7 @@ fn default_config() -> Config {
 pub fn load(path: &str) -> Result<Config> {
     let data = std::fs::read(path).with_context(|| format!("read {path}"))?;
     let data = strip_json_comments(&data).with_context(|| format!("parse {path}"))?;
+    let data = migrate_oauth_fields(&data).with_context(|| format!("parse {path}"))?;
     let mut cfg: Config = serde_json::from_slice(&data).with_context(|| format!("parse {path}"))?;
     let defaults = default_config();
     merge_defaults(&mut cfg, &defaults);
@@ -401,6 +486,15 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
     cfg.rotation.defaults();
     validate_rotation(&cfg.rotation, &[])?;
     cfg.warp.normalize()?;
+    if let Some(environment) = cfg.upstream.prompt_environment.as_mut() {
+        environment.normalize()?;
+    }
+    if let Some(connection) = cfg.go_oauth.as_ref() {
+        connection.validate_for_plan(crate::oauth::Plan::Go).map_err(|error| anyhow!("{error}"))?;
+    }
+    if let Some(connection) = cfg.zen_oauth.as_ref() {
+        connection.validate_for_plan(crate::oauth::Plan::Zen).map_err(|error| anyhow!("{error}"))?;
+    }
     trim_list(&mut cfg.server_keys);
     remap_server_key_metadata(&mut cfg);
     trim_list(&mut cfg.zen_keys);
@@ -440,7 +534,7 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
     if cfg.first_enabled_server_key().is_empty() {
         bail!("at least one server key must remain enabled");
     }
-    if !cfg.anonymous && cfg.zen_keys.is_empty() && cfg.go_keys.is_empty() {
+    if !cfg.anonymous && cfg.zen_keys.is_empty() && cfg.go_keys.is_empty() && cfg.zen_oauth.is_none() && cfg.go_oauth.is_none() {
         bail!("zen_keys or go_keys must contain at least one upstream key unless anonymous is enabled");
     }
     if cfg.retry.max_attempts < 1 {
@@ -448,6 +542,18 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
     }
     if cfg.retry.timeout_seconds < 1 {
         bail!("retry.timeout_seconds must be at least 1");
+    }
+    if cfg.retry.stream_resume_max_attempts == 0 {
+        cfg.retry.stream_resume_max_attempts = 1;
+    }
+    if !(1..=10).contains(&cfg.retry.stream_resume_max_attempts) {
+        bail!("retry.stream_resume_max_attempts must be between 1 and 10");
+    }
+    if cfg.retry.stream_resume_timeout == 0 {
+        cfg.retry.stream_resume_timeout = 60;
+    }
+    if !(1..=86400).contains(&cfg.retry.stream_resume_timeout) {
+        bail!("retry.stream_resume_timeout must be between 1 and 86400 seconds");
     }
     if cfg.models.refresh_seconds < 1 {
         bail!("models.refresh_seconds must be at least 1");
@@ -480,6 +586,7 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
     if cfg.logging.ring_size < 100 || cfg.logging.ring_size > 50000 {
         bail!("logging.ring_size must be between 100 and 50000");
     }
+    cfg.logging.file_path = cfg.logging.file_path.trim().to_string();
     if !cfg.webui.password.is_empty() && cfg.webui.password.chars().count() < 10 {
         bail!("webui.password must contain at least 10 characters");
     }
@@ -500,7 +607,7 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
         }
     }
     for raw in cfg.runtime_proxies() {
-        if raw == "direct" {
+        if !direct_network(&raw).is_empty() {
             continue;
         }
         let (clean, _) = parse_proxy_entry(&raw);
@@ -516,6 +623,7 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
     if let Some(backoff) = cfg.models.anonymous_backoff.as_mut() {
         backoff.normalize()?;
     }
+    normalize_model_aliases(&mut cfg)?;
     for (model, protocol) in &cfg.models.protocols {
         if model.is_empty() || Protocol::from_str(protocol).is_none() {
             bail!("models.protocols contains invalid mapping {:?}: {:?}", model, protocol);
@@ -546,6 +654,49 @@ fn validate_effort(name: &str, value: &str) -> Result<()> {
         "" | "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none" => Ok(()),
         _ => bail!("{name} must be one of auto, minimal, low, medium, high, xhigh, max, none, or empty to disable the override"),
     }
+}
+
+
+fn normalize_model_aliases(cfg: &mut Config) -> Result<()> {
+    if cfg.models.aliases.is_empty() {
+        return Ok(());
+    }
+    let mut aliases = BTreeMap::new();
+    for (public, model) in &cfg.models.aliases {
+        if public.chars().any(char::is_control) || model.chars().any(char::is_control) {
+            bail!("models.aliases must contain nonempty model names without control characters");
+        }
+        let public = public.trim();
+        let model = model.trim();
+        if public.is_empty() || model.is_empty() {
+            bail!("models.aliases must contain nonempty model names without control characters");
+        }
+        if let Some(existing) = aliases.get(public) {
+            if existing.as_str() != model {
+                bail!("models.aliases contains conflicting entries for the same public name");
+            }
+        }
+        if public == cfg.rotation.sota.alias
+            || public == cfg.rotation.sweet.alias
+            || model == cfg.rotation.sota.alias
+            || model == cfg.rotation.sweet.alias
+        {
+            bail!("models.aliases must not use a rotation group alias as a public name or upstream model");
+        }
+        aliases.insert(public.to_string(), model.to_string());
+    }
+    let mut known: std::collections::HashSet<String> = aliases.values().cloned().collect();
+    known.extend(cfg.models.protocols.keys().cloned());
+    for connection in [cfg.go_oauth.as_ref(), cfg.zen_oauth.as_ref()].into_iter().flatten() {
+        known.extend(connection.routes.keys().cloned());
+    }
+    for (public, model) in &aliases {
+        if public != model && known.contains(public) {
+            bail!("models.aliases public name {:?} shadows an upstream model ID", public);
+        }
+    }
+    cfg.models.aliases = aliases;
+    Ok(())
 }
 
 fn normalize_reasoning(cfg: &mut Config) -> Result<()> {
@@ -584,8 +735,8 @@ fn normalize_proxy_bindings(cfg: &mut Config) -> Result<()> {
         let (clean, _) = parse_proxy_entry(&raw);
         known_proxies.insert(raw.clone(), raw.clone());
         known_proxies.insert(clean.clone(), raw.clone());
-        if clean == "direct" {
-            known_proxies.insert("direct".to_string(), "direct".to_string());
+        if !direct_network(&raw).is_empty() {
+            known_proxies.insert(raw.trim().to_string(), raw.trim().to_string());
         }
     }
     let mut normalized = BTreeMap::new();

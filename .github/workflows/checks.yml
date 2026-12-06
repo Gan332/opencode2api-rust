@@ -84,3 +84,11 @@ jobs:
           else
             test -x target/release/opencode2api
           fi
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode2api-${{ runner.os }}
+          path: |
+            target/release/opencode2api
+            target/release/opencode2api.exe
+          if-no-files-found: ignore

@@ -25,6 +25,7 @@ pub fn default_sota_order() -> Vec<String> {
 #[serde(default, deny_unknown_fields)]
 pub struct RotationGroup {
     pub alias: String,
+    #[serde(deserialize_with = "super::deserialize_vec_or_default")]
     pub order: Vec<String>,
 }
 

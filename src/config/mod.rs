@@ -35,15 +35,19 @@ use url::Url;
 pub struct Config {
     pub rotation: RotationConfig,
     pub listen: String,
+    #[serde(deserialize_with = "deserialize_vec_or_default")]
     pub server_keys: Vec<String>,
     pub server_key_metadata: BTreeMap<String, ServerKeyMetadata>,
+    #[serde(deserialize_with = "deserialize_vec_or_default")]
     pub zen_keys: Vec<String>,
+    #[serde(deserialize_with = "deserialize_vec_or_default")]
     pub go_keys: Vec<String>,
     pub go_oauth: Option<crate::oauth::Connection>,
     pub zen_oauth: Option<crate::oauth::Connection>,
     pub anonymous: bool,
     pub keys_direct: bool,
     pub warp: WarpConfig,
+    #[serde(deserialize_with = "deserialize_vec_or_default")]
     pub proxies: Vec<String>,
     pub proxyfile: String,
     pub proxy_bindings: BTreeMap<String, String>,
@@ -57,6 +61,14 @@ pub struct Config {
     pub reasoning: ReasoningConfig,
     #[serde(skip)]
     pub effective_proxies: Vec<String>,
+}
+
+pub(crate) fn deserialize_vec_or_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Config {

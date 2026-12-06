@@ -256,7 +256,6 @@ impl RuntimeController {
             oauth_refresh_lock: tokio::sync::Mutex::new(()),
             effective,
         };
-        controller.refresh_catalog().await;
         Ok(controller)
     }
 
@@ -525,8 +524,29 @@ impl RuntimeController {
                 }
             }
         }
-        if !zen.is_empty() || !go_models.is_empty() {
-            gateway.catalog.replace(zen, go_models);
+        if zen.is_empty() && cfg.anonymous {
+            zen = fetch_anonymous_catalog(&gateway, &cfg).await;
+        }
+        let capabilities = fetch_catalog_capabilities(&gateway).await;
+        let zen = (!zen.is_empty()).then_some(zen);
+        let go_models = (!go_models.is_empty()).then_some(go_models);
+        if zen.is_some() || go_models.is_some() {
+            let (native, unsupported, metadata) = capabilities
+                .map(|value| {
+                    (
+                        Some(value.protocols),
+                        Some(value.unsupported),
+                        Some(value.metadata),
+                    )
+                })
+                .unwrap_or((None, None, None));
+            gateway.catalog.replace_with_capabilities(
+                zen,
+                go_models,
+                native,
+                unsupported,
+                metadata,
+            );
             let _ = gateway.catalog.save_cache();
         }
         let available: HashMap<String, bool> = gateway
@@ -1353,4 +1373,67 @@ fn resolve_target(gateway: &Gateway, model: &str, external: Protocol) -> Result<
     let mut target = upstream::target_for(cfg, model, protocol, tier, anonymous);
     target.public_model = model.to_string();
     Ok(target)
+}
+
+fn catalog_transport(proxy: Option<&str>) -> Option<crate::httpx::Transport> {
+    let mut options = crate::httpx::TransportOptions::default();
+    if let Some(proxy) = proxy {
+        options.proxy = Some(url::Url::parse(proxy).ok()?);
+    }
+    crate::httpx::Transport::new(options).ok()
+}
+
+async fn fetch_anonymous_catalog(gateway: &Gateway, cfg: &Config) -> Vec<String> {
+    if let Some(pool) = gateway.warp.as_ref() {
+        if let Ok(Ok(lease)) = tokio::time::timeout(Duration::from_secs(15), pool.acquire()).await {
+            if let Some(transport) = catalog_transport(Some(&lease.socks_url())) {
+                if let (models, _, Ok(())) = crate::models::discovery::fetch_models(
+                    &transport,
+                    &cfg.upstream.anonymous,
+                    "public",
+                )
+                .await
+                {
+                    return models;
+                }
+            }
+        }
+    }
+    if let Some(transport) = catalog_transport(None) {
+        if let (models, _, Ok(())) =
+            crate::models::discovery::fetch_models(&transport, &cfg.upstream.anonymous, "public")
+                .await
+        {
+            return models;
+        }
+    }
+    Vec::new()
+}
+
+async fn fetch_catalog_capabilities(gateway: &Gateway) -> Option<crate::models::Capabilities> {
+    if let Some(pool) = gateway.warp.as_ref() {
+        if let Ok(Ok(lease)) = tokio::time::timeout(Duration::from_secs(15), pool.acquire()).await {
+            if let Some(transport) = catalog_transport(Some(&lease.socks_url())) {
+                if let Ok(capabilities) = crate::models::discovery::fetch_capabilities(
+                    &transport,
+                    crate::models::discovery::CAPABILITIES_URL,
+                )
+                .await
+                {
+                    return Some(capabilities);
+                }
+            }
+        }
+    }
+    if let Some(transport) = catalog_transport(None) {
+        if let Ok(capabilities) = crate::models::discovery::fetch_capabilities(
+            &transport,
+            crate::models::discovery::CAPABILITIES_URL,
+        )
+        .await
+        {
+            return Some(capabilities);
+        }
+    }
+    None
 }

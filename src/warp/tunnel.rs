@@ -166,8 +166,11 @@ impl Tunnel {
                     initial_peer,
                     command_rx,
                     alive_thread,
+                    &ready_tx,
                 );
-                let _ = ready_tx.send(result.map(|_| ()));
+                if let Err(error) = result {
+                    let _ = ready_tx.send(Err(error));
+                }
             })
             .map_err(|error| anyhow!("start WARP tunnel thread: {error}"))?;
         let ready =
@@ -481,6 +484,7 @@ fn run_tunnel(
     initial_peer: SocketAddr,
     mut commands: UnboundedReceiver<Command>,
     alive: Arc<AtomicBool>,
+    ready: &std::sync::mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let tunn = Tunn::new(
         StaticSecret::from(private),
@@ -519,6 +523,7 @@ fn run_tunnel(
     };
     let mut buffer = vec![0u8; 65535];
     let mut last_tick = std::time::Instant::now();
+    let _ = ready.send(Ok(()));
     while alive.load(Ordering::Relaxed) {
         loop {
             match commands.try_recv() {

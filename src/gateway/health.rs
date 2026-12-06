@@ -19,9 +19,7 @@ pub fn health_payload(gateway: &Gateway) -> (StatusCode, Value) {
     } else {
         cfg.go_keys.len()
     };
-    let proxies = cfg.runtime_proxies();
-    let proxy_total = proxies.len();
-    let proxy_healthy = proxy_total;
+    let (proxy_total, proxy_healthy) = gateway.transports.health_counts();
     let stale_after = (cfg.models.refresh_seconds.max(1) * 2).max(60);
     let now = OffsetDateTime::now_utc();
     let mut issues: Vec<String> = Vec::new();
@@ -64,7 +62,11 @@ pub fn health_payload(gateway: &Gateway) -> (StatusCode, Value) {
     if zen_keys + go_keys == 0 && !cfg.anonymous {
         issues.push("no_upstream_keys".into());
     }
-    let warp_active = 0usize;
+    let warp_snapshot = gateway.warp.as_ref().map(|pool| pool.snapshot());
+    let warp_active = warp_snapshot
+        .as_ref()
+        .map(|value| value.active)
+        .unwrap_or(0);
     let warp_blocking = cfg.warp.enabled && warp_active == 0;
     if warp_blocking {
         issues.push("warp_unavailable".into());
@@ -88,11 +90,11 @@ pub fn health_payload(gateway: &Gateway) -> (StatusCode, Value) {
         json!({
             "status": if warp_active > 0 { "ready" } else { "unavailable" },
             "stack": cfg.warp.stack,
-            "size": cfg.warp.pool_size,
-            "preload": cfg.warp.pool_size,
+            "size": warp_snapshot.as_ref().map(|value| value.size).unwrap_or(cfg.warp.pool_size.max(1) as usize),
+            "preload": warp_snapshot.as_ref().map(|value| value.preload).unwrap_or(1),
             "active": warp_active,
-            "standby": 0,
-            "cooling": 0,
+            "standby": warp_snapshot.as_ref().map(|value| value.standby).unwrap_or(0),
+            "cooling": warp_snapshot.as_ref().map(|value| value.cooling).unwrap_or(0),
         })
     } else {
         Value::Null

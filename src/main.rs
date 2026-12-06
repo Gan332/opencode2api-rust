@@ -63,7 +63,7 @@ fn parse_args() -> Result<Args> {
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
-        eprintln!("opencode2api: {error}");
+        eprintln!("opencode2api: {error:#}");
         std::process::exit(1);
     }
 }
@@ -100,15 +100,20 @@ async fn serve(args: &Args) -> Result<()> {
     }
     let manager =
         Arc::new(RuntimeController::new(&args.config, cfg.clone(), monitor.clone()).await?);
-    let refresh = tokio::spawn({
+    tokio::spawn({
         let manager = manager.clone();
         async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.tick().await;
+            let _ = manager.refresh_pricing().await;
+        }
+    });
+    let refresh = tokio::spawn({
+        let manager = manager.clone();
+        let interval = Duration::from_secs(cfg.models.refresh_seconds.max(1) as u64);
+        async move {
             loop {
-                ticker.tick().await;
                 manager.refresh_catalog().await;
                 manager.check_free_models().await;
+                tokio::time::sleep(interval).await;
             }
         }
     });

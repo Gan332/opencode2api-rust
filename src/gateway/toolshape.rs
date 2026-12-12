@@ -530,7 +530,7 @@ fn bind_official_tool_aliases(
                 break;
             }
             for declared in declared_names {
-                if renames.wire(declared).is_none() {
+                if !renames.declared(declared) {
                     continue;
                 }
                 if renames.resolve(&candidate).0 == *declared {
@@ -1166,9 +1166,11 @@ pub fn rename_and_complete_tools(
     super::tooladapt::bind_exec_command_adapters(&mut renames, platform);
     let mut declared = BTreeMap::new();
     for name in &declared_names {
-        if let Some(wire) = renames.wire(name) {
-            declared.insert(name.clone(), wire);
+        if !renames.declared(name) {
+            continue;
         }
+        let wire = renames.wire(name).unwrap_or_else(|| name.clone());
+        declared.insert(name.clone(), wire);
     }
     let lane_official = official_tool_name_set(v1);
     sanitize_tool_history(payload, protocol, &declared, &renames, &lane_official);

@@ -82,10 +82,13 @@ async function enterConsole(session) {
 
 async function boot() {
   try {
-    await enterConsole(await api("/api/auth/session"));
-  } catch {
-    showLogin();
-  }
+    const session = await api("/api/auth/session");
+    if (session?.authenticated === true && session.csrf_token) {
+      await enterConsole(session);
+      return;
+    }
+  } catch {}
+  showLogin();
 }
 
 setUnauthorizedHandler(showLogin);

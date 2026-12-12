@@ -37,7 +37,7 @@ use axum::Router;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -45,6 +45,7 @@ use time::OffsetDateTime;
 
 const MAX_REQUEST_BODY: usize = 32 << 20;
 const MAX_RESPONSE_BODY: usize = 64 << 20;
+const WARP_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EffectiveListeners {
@@ -974,6 +975,7 @@ async fn attempt_with_retries(
     let limit = gateway.cfg.retry.max_attempts.max(1);
     let mut last_result: Option<AttemptResult> = None;
     let mut last_error: Option<anyhow::Error> = None;
+    let mut tried_egresses = HashSet::new();
     for number in 1..=limit {
         match attempt(
             gateway, headers, payload, external, model, alias, request_id,
@@ -982,6 +984,27 @@ async fn attempt_with_retries(
         {
             Ok(result) => {
                 let retryable = result.retryable;
+                if let Some(lease) = result.lease.as_ref() {
+                    let key = lease.egress_key();
+                    if !key.is_empty() {
+                        tried_egresses.insert(key);
+                    }
+                }
+                let exhausted = retryable
+                    && result.lease.is_some()
+                    && matches!(result.status.as_u16(), 403 | 429)
+                    && gateway
+                        .warp
+                        .as_ref()
+                        .map(|pool| !pool.has_untried_active(&tried_egresses))
+                        .unwrap_or(false);
+                if exhausted {
+                    tracing::warn!(
+                        "all active WARP exits returned HTTP {}; stopping retries",
+                        result.status.as_u16()
+                    );
+                    return Ok(result);
+                }
                 if retryable && number < limit {
                     last_error = Some(anyhow!("upstream returned HTTP {}", result.status.as_u16()));
                     last_result = Some(result);
@@ -1070,13 +1093,25 @@ async fn attempt(
     let warp_eligible =
         gateway.warp.is_some() && (target.anonymous || gateway.catalog.is_free_model(model));
     let lease = if warp_eligible {
-        match gateway.warp.as_ref().unwrap().acquire().await {
-            Ok(lease) => Some(lease),
-            Err(error) => {
+        match tokio::time::timeout(
+            WARP_ACQUIRE_TIMEOUT,
+            gateway.warp.as_ref().unwrap().acquire(),
+        )
+        .await
+        {
+            Ok(Ok(lease)) => Some(lease),
+            Ok(Err(error)) => {
                 if cfg.warp.proxy_fallback {
                     None
                 } else {
                     return Err(error.context("acquire OpenCode WARP egress"));
+                }
+            }
+            Err(_) => {
+                if cfg.warp.proxy_fallback {
+                    None
+                } else {
+                    return Err(anyhow!("timed out acquiring an OpenCode WARP egress"));
                 }
             }
         }
@@ -1376,63 +1411,145 @@ fn resolve_target(gateway: &Gateway, model: &str, external: Protocol) -> Result<
 }
 
 fn catalog_transport(proxy: Option<&str>) -> Option<crate::httpx::Transport> {
-    let mut options = crate::httpx::TransportOptions::default();
+    let mut options = crate::httpx::TransportOptions {
+        response_header_timeout: Duration::from_secs(15),
+        ..Default::default()
+    };
     if let Some(proxy) = proxy {
         options.proxy = Some(url::Url::parse(proxy).ok()?);
     }
     crate::httpx::Transport::new(options).ok()
 }
 
+const CATALOG_DIRECT_TIMEOUT: Duration = Duration::from_secs(20);
+const CATALOG_WARP_TIMEOUT: Duration = Duration::from_secs(20);
+const CATALOG_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn fetch_anonymous_catalog(gateway: &Gateway, cfg: &Config) -> Vec<String> {
-    if let Some(pool) = gateway.warp.as_ref() {
-        if let Ok(Ok(lease)) = tokio::time::timeout(Duration::from_secs(15), pool.acquire()).await {
-            if let Some(transport) = catalog_transport(Some(&lease.socks_url())) {
-                if let (models, _, Ok(())) = crate::models::discovery::fetch_models(
-                    &transport,
-                    &cfg.upstream.anonymous,
-                    "public",
-                )
-                .await
-                {
-                    return models;
-                }
+    if let Some(transport) = catalog_transport(None) {
+        match tokio::time::timeout(
+            CATALOG_DIRECT_TIMEOUT,
+            crate::models::discovery::fetch_models(&transport, &cfg.upstream.anonymous, "public"),
+        )
+        .await
+        {
+            Ok((models, _, Ok(()))) => return models,
+            Ok((_, status, Err(error))) => {
+                tracing::warn!(
+                    "anonymous catalog refresh via direct egress failed (status {status}): {error}"
+                );
             }
+            Err(_) => tracing::warn!("anonymous catalog refresh via direct egress timed out"),
         }
     }
-    if let Some(transport) = catalog_transport(None) {
-        if let (models, _, Ok(())) =
-            crate::models::discovery::fetch_models(&transport, &cfg.upstream.anonymous, "public")
-                .await
+    let Some(pool) = gateway.warp.as_ref() else {
+        return Vec::new();
+    };
+    let limit = cfg.retry.max_attempts.clamp(1, 4);
+    let mut tried = HashSet::new();
+    for _ in 0..limit {
+        let lease = match tokio::time::timeout(CATALOG_ACQUIRE_TIMEOUT, pool.acquire()).await {
+            Ok(Ok(lease)) => lease,
+            Ok(Err(error)) => {
+                tracing::warn!("anonymous catalog refresh could not acquire WARP egress: {error}");
+                break;
+            }
+            Err(_) => {
+                tracing::warn!("anonymous catalog refresh waited too long for a WARP egress");
+                break;
+            }
+        };
+        let key = lease.egress_key();
+        if !key.is_empty() && !tried.insert(key) {
+            if !pool.has_untried_active(&tried) {
+                break;
+            }
+            continue;
+        }
+        let Some(transport) = catalog_transport(Some(&lease.socks_url())) else {
+            continue;
+        };
+        match tokio::time::timeout(
+            CATALOG_WARP_TIMEOUT,
+            crate::models::discovery::fetch_models(&transport, &cfg.upstream.anonymous, "public"),
+        )
+        .await
         {
-            return models;
+            Ok((models, _, Ok(()))) => return models,
+            Ok((_, status, Err(error))) => {
+                if status == 403 || status == 429 {
+                    pool.report(&lease, status, &[]);
+                }
+                tracing::warn!(
+                    "anonymous catalog refresh via WARP egress {lease} failed (status {status}): {error}"
+                );
+            }
+            Err(_) => {
+                tracing::warn!("anonymous catalog refresh via WARP egress {lease} timed out");
+                pool.fail(&lease, "catalog request timed out");
+            }
+        }
+        if !pool.has_untried_active(&tried) {
+            break;
         }
     }
     Vec::new()
 }
 
 async fn fetch_catalog_capabilities(gateway: &Gateway) -> Option<crate::models::Capabilities> {
-    if let Some(pool) = gateway.warp.as_ref() {
-        if let Ok(Ok(lease)) = tokio::time::timeout(Duration::from_secs(15), pool.acquire()).await {
-            if let Some(transport) = catalog_transport(Some(&lease.socks_url())) {
-                if let Ok(capabilities) = crate::models::discovery::fetch_capabilities(
-                    &transport,
-                    crate::models::discovery::CAPABILITIES_URL,
-                )
-                .await
-                {
-                    return Some(capabilities);
-                }
-            }
-        }
-    }
     if let Some(transport) = catalog_transport(None) {
-        if let Ok(capabilities) = crate::models::discovery::fetch_capabilities(
-            &transport,
-            crate::models::discovery::CAPABILITIES_URL,
+        if let Ok(Ok(capabilities)) = tokio::time::timeout(
+            CATALOG_DIRECT_TIMEOUT,
+            crate::models::discovery::fetch_capabilities(
+                &transport,
+                crate::models::discovery::CAPABILITIES_URL,
+            ),
         )
         .await
         {
             return Some(capabilities);
+        }
+    }
+    let pool = gateway.warp.as_ref()?;
+    let limit = gateway.cfg.retry.max_attempts.clamp(1, 3);
+    let mut tried = HashSet::new();
+    for _ in 0..limit {
+        let lease = match tokio::time::timeout(CATALOG_ACQUIRE_TIMEOUT, pool.acquire()).await {
+            Ok(Ok(lease)) => lease,
+            Ok(Err(_)) | Err(_) => break,
+        };
+        let key = lease.egress_key();
+        if !key.is_empty() && !tried.insert(key) {
+            if !pool.has_untried_active(&tried) {
+                break;
+            }
+            continue;
+        }
+        let Some(transport) = catalog_transport(Some(&lease.socks_url())) else {
+            continue;
+        };
+        match tokio::time::timeout(
+            CATALOG_WARP_TIMEOUT,
+            crate::models::discovery::fetch_capabilities(
+                &transport,
+                crate::models::discovery::CAPABILITIES_URL,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(capabilities)) => return Some(capabilities),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    "capability catalog refresh via WARP egress {lease} failed: {error}"
+                );
+            }
+            Err(_) => {
+                tracing::warn!("capability catalog refresh via WARP egress {lease} timed out");
+                pool.fail(&lease, "capability catalog request timed out");
+            }
+        }
+        if !pool.has_untried_active(&tried) {
+            break;
         }
     }
     None

@@ -60,6 +60,17 @@ pub struct Pool {
     create_slots: Arc<Semaphore>,
 }
 
+struct WaitGuard<'a> {
+    pool: &'a Pool,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.pool.inner.lock();
+        inner.waiting = inner.waiting.saturating_sub(1);
+    }
+}
+
 impl Pool {
     pub async fn new(options: Options) -> Result<Arc<Self>> {
         let stack = crate::warp::parse_stack(&options.stack)?;
@@ -82,23 +93,12 @@ impl Pool {
             notify: Notify::new(),
             create_slots: Arc::new(Semaphore::new(CREATE_CONCURRENCY)),
         });
-        let mut first = pool.create_exit().await;
-        while let Err(error) = &first {
-            let Some(pause) = registration_pause(error) else {
-                return Err(anyhow!("{error}"));
-            };
-            tracing::info!("OpenCode WARP first registration paused for {:?}", pause);
-            tokio::time::sleep(pause).await;
-            first = pool.create_exit().await;
-        }
-        let first = first?;
         tracing::info!(
-            "OpenCode WARP/{} pool ready (max {} exits, preloading {})",
-            first.stack.as_str(),
+            "OpenCode WARP/{} pool starting (max {} exits, preloading {})",
+            pool.stack.as_str(),
             size,
             preload
         );
-        pool.inner.lock().active.push(first);
         pool.start_refill();
         Ok(pool)
     }
@@ -221,9 +221,9 @@ impl Pool {
                 self.start_refill();
             }
             if let Some(notified) = notified {
-                notified.await;
+                let _guard = WaitGuard { pool: self };
+                let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
             }
-            self.inner.lock().waiting -= 1;
         }
     }
 
@@ -253,7 +253,7 @@ impl Pool {
                 return false;
             }
             let key = exit.egress_key();
-            key.is_empty() || !tried.contains(&key)
+            !key.is_empty() && !tried.contains(&key)
         })
     }
 

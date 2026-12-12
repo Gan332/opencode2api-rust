@@ -23,7 +23,7 @@ use tower::ServiceExt;
 
 use crate::gateway::errors::{json_response, text_response};
 
-const SESSION_COOKIE: &str = "opencode2api_session";
+const SESSION_COOKIE: &str = "opencode2api_rust_session";
 const MAX_LOGIN_FAILURES: usize = 8;
 const LOGIN_WINDOW: Duration = Duration::from_secs(10 * 60);
 
@@ -160,6 +160,64 @@ impl Server {
     }
 }
 
+fn request_is_secure(headers: &HeaderMap) -> bool {
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .map(|value| value.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    if forwarded_proto {
+        return true;
+    }
+    headers
+        .get("forwarded")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value.split(',').any(|part| {
+                part.split(';')
+                    .any(|pair| pair.trim().eq_ignore_ascii_case("proto=https"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn session_cookie(token: &str, ttl: Duration, secure: bool) -> String {
+    let format = time::macros::format_description!(
+        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+    );
+    let expires = (OffsetDateTime::now_utc()
+        + time::Duration::seconds(ttl.as_secs().min(i64::MAX as u64) as i64))
+    .format(&format)
+    .unwrap_or_else(|_| "Thu, 01 Jan 1970 00:00:00 GMT".to_string());
+    let mut cookie = format!(
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}; Expires={expires}",
+        ttl.as_secs()
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+fn cleared_session_cookie(secure: bool) -> String {
+    let mut cookie = format!(
+        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn security_headers(
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -266,25 +324,23 @@ async fn login(State(server): State<Arc<Server>>, headers: HeaderMap, body: Byte
         &json!({"authenticated": true, "csrf_token": csrf}),
         "",
     );
-    let cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
-        ttl.as_secs()
-    );
+    let cookie = session_cookie(&token, ttl, request_is_secure(&headers));
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
-    response
+    no_store(response)
 }
 
 async fn session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
-    match server.require_session(&headers) {
+    let response = match server.require_session(&headers) {
         Ok(session) => json_response(
             StatusCode::OK,
             &json!({"authenticated": true, "csrf_token": session.csrf}),
             "",
         ),
         Err(_) => json_response(StatusCode::OK, &json!({"authenticated": false}), ""),
-    }
+    };
+    no_store(response)
 }
 
 async fn logout(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
@@ -295,13 +351,13 @@ async fn logout(State(server): State<Arc<Server>>, headers: HeaderMap) -> Respon
         server.sessions.lock().remove(&token);
     }
     let mut response = json_response(StatusCode::OK, &json!({"ok": true}), "");
+    let cookie = cleared_session_cookie(request_is_secure(&headers));
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static(
-            "opencode2api_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
-        ),
+        HeaderValue::from_str(&cookie)
+            .unwrap_or_else(|_| HeaderValue::from_static("opencode2api_rust_session=")),
     );
-    response
+    no_store(response)
 }
 
 fn config_view(cfg: &Config) -> Value {

@@ -99,7 +99,7 @@ pub struct WarpStatus {
     pub egress: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ResourceSnapshot {
     pub models: crate::models::CatalogSnapshot,
     pub keys: Vec<KeyStatus>,

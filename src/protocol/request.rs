@@ -462,8 +462,10 @@ fn append_responses_tool(tool: &Value, depth: usize, request: &mut BridgeRequest
             });
         }
         "namespace" if depth == 0 => {
-            for raw in jsonutil::slice_at(tool, &["tools"]) {
-                append_responses_tool(&raw, depth + 1, request);
+            if let Some(map) = tool.as_object() {
+                for raw in jsonutil::slice_at(map, &["tools"]) {
+                    append_responses_tool(&raw, depth + 1, request);
+                }
             }
         }
         _ => {}

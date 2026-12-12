@@ -1,6 +1,6 @@
 [package]
 name = "opencode2api"
-version = "1.5.3"
+version = "1.5.4"
 edition = "2021"
 rust-version = "1.84"
 description = "OpenAI-compatible gateway for OpenCode Zen/Go with WARP egress"

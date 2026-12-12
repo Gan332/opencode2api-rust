@@ -399,7 +399,7 @@ impl Default for WebUIConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            listen: "0.0.0.0:8081".to_string(),
+            listen: "0.0.0.0:18081".to_string(),
             username: String::new(),
             password: String::new(),
             password_hash: String::new(),
@@ -456,7 +456,7 @@ impl PerformanceConfig {
 fn default_config() -> Config {
     Config {
         rotation: RotationConfig::default(),
-        listen: "127.0.0.1:8080".to_string(),
+        listen: "127.0.0.1:18080".to_string(),
         server_keys: Vec::new(),
         server_key_metadata: BTreeMap::new(),
         zen_keys: Vec::new(),

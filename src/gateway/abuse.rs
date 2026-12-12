@@ -22,6 +22,17 @@ pub fn is_network_abuse_block(status: StatusCode, body: &[u8]) -> bool {
     text.contains("free models aren't available") && text.contains("from your current network")
 }
 
+pub fn is_usage_limit_reached(status: StatusCode, body: &[u8]) -> bool {
+    if status != StatusCode::TOO_MANY_REQUESTS {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains("free usage limit")
+        || text.contains("usage limit reached")
+        || text.contains("usage limit exceeded")
+        || text.contains("quota exceeded")
+}
+
 pub fn is_deterministic_client_response(status: StatusCode, body: &[u8]) -> bool {
     if status != StatusCode::BAD_REQUEST && status != StatusCode::UNPROCESSABLE_ENTITY {
         return false;
@@ -46,8 +57,30 @@ pub fn should_retry(status: StatusCode, body: &[u8]) -> bool {
     if is_network_abuse_block(status, body) {
         return false;
     }
+    if is_usage_limit_reached(status, body) {
+        return false;
+    }
     matches!(
         status.as_u16(),
         401 | 403 | 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_limit_429_is_not_retried() {
+        let body = br#"{"error":{"message":"Free usage limit reached. Free models work in OpenCode; subscribe to OpenCode Go."}}"#;
+        assert!(is_usage_limit_reached(StatusCode::TOO_MANY_REQUESTS, body));
+        assert!(!should_retry(StatusCode::TOO_MANY_REQUESTS, body));
+    }
+
+    #[test]
+    fn generic_429_still_retries() {
+        let body = br#"{"error":{"message":"rate limited, slow down"}}"#;
+        assert!(!is_usage_limit_reached(StatusCode::TOO_MANY_REQUESTS, body));
+        assert!(should_retry(StatusCode::TOO_MANY_REQUESTS, body));
+    }
 }

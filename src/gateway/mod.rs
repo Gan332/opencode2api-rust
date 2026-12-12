@@ -1158,18 +1158,26 @@ async fn attempt(
     let upstream_headers = upstream.headers().clone();
     if !status.is_success() {
         let body = upstream.bytes().await.unwrap_or_default().to_vec();
-        if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), lease.as_ref()) {
-            pool.report(lease, status.as_u16(), &body);
-        }
-        if let Some(node) = anonymous_node.as_ref() {
-            let code = status.as_u16();
-            if code == 401 || code == 403 || code == 429 || code >= 500 {
-                gateway.anonymous.note_failure();
-                gateway
-                    .anonymous
-                    .mark_failure(node, Some(code), false, Duration::ZERO);
-            } else {
-                gateway.anonymous.note_neutral();
+        let usage_limit = abuse::is_usage_limit_reached(status, &body);
+        if !usage_limit {
+            let retry_after = upstream_headers
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(crate::warp::registrar::parse_retry_after)
+                .unwrap_or_default();
+            if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), lease.as_ref()) {
+                pool.report_with_retry_after(lease, status.as_u16(), &body, retry_after);
+            }
+            if let Some(node) = anonymous_node.as_ref() {
+                let code = status.as_u16();
+                if code == 401 || code == 403 || code == 429 || code >= 500 {
+                    gateway.anonymous.note_failure();
+                    gateway
+                        .anonymous
+                        .mark_failure(node, Some(code), false, retry_after);
+                } else {
+                    gateway.anonymous.note_neutral();
+                }
             }
         }
         if title_request && status == StatusCode::TOO_MANY_REQUESTS {
@@ -1197,7 +1205,9 @@ async fn attempt(
         let text = String::from_utf8_lossy(&body);
         gateway.observe(model, false, status, &text);
         let retryable = abuse::should_retry(status, &body);
-        let outcome = if abuse::is_network_abuse_block(status, &body) {
+        let outcome = if usage_limit {
+            "upstream_usage_limit"
+        } else if abuse::is_network_abuse_block(status, &body) {
             "upstream_abuse_block"
         } else if abuse::is_deterministic_client_response(status, &body) {
             "upstream_client_error"

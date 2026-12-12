@@ -57,6 +57,8 @@ pub struct Options {
     pub stack: String,
     pub source_ipv6: String,
     pub state_file: String,
+    #[serde(default)]
+    pub device_file: String,
     pub proxy_fallback: bool,
 }
 
@@ -67,6 +69,7 @@ impl Default for Options {
             stack: "ipv6".to_string(),
             source_ipv6: String::new(),
             state_file: String::new(),
+            device_file: String::new(),
             proxy_fallback: false,
         }
     }
@@ -98,6 +101,13 @@ pub fn state_path(config_path: &str) -> String {
         return String::new();
     }
     format!("{config_path}.warp-peers.json")
+}
+
+pub fn device_path(config_path: &str) -> String {
+    if config_path.is_empty() {
+        return String::new();
+    }
+    format!("{config_path}.warp-devices.json")
 }
 
 pub fn random_hex(size: usize) -> String {

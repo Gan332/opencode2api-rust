@@ -164,6 +164,7 @@ async fn build_warp_pool(cfg: &Config, config_path: &str) -> Option<Arc<crate::w
         stack: cfg.warp.stack.clone(),
         source_ipv6: cfg.warp.source_ipv6.clone(),
         state_file: crate::warp::state_path(config_path),
+        device_file: crate::warp::device_path(config_path),
         proxy_fallback: cfg.warp.proxy_fallback,
     };
     match crate::warp::Pool::new(options).await {

@@ -2,14 +2,16 @@
 
 use super::endpoint::random_source;
 use super::exit::Exit;
-use super::registrar::{registration_pause, Registrar};
+use super::registrar::{registration_pause, Registrar, Registration};
 use super::{Options, Snapshot, Stack};
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 use tokio::sync::{Notify, Semaphore};
 
 pub const DEFAULT_POOL_SIZE: usize = 2;
@@ -18,8 +20,74 @@ const REFILL_RETRY_DELAY: Duration = Duration::from_secs(5);
 const REFILL_FAILURE_THRESHOLD: i64 = 3;
 const REFILL_BACKOFF_BASE: Duration = Duration::from_secs(60);
 const REFILL_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
-const CREATE_CONCURRENCY: usize = 2;
+const CREATE_CONCURRENCY: usize = 4;
+const REGISTRATION_CONCURRENCY: usize = 2;
 const SCALE_DOWN_DELAY: Duration = Duration::from_secs(60);
+const DEVICE_CACHE_LIMIT: usize = 64;
+const DEVICE_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedRegistration {
+    #[serde(default)]
+    egress: String,
+    #[serde(default)]
+    instance: String,
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    saved_at: Option<OffsetDateTime>,
+    #[serde(default)]
+    registration: Registration,
+    #[serde(skip)]
+    busy: bool,
+}
+
+fn process_instance() -> &'static str {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| super::random_hex(8))
+}
+
+fn load_devices(path: &str) -> Vec<CachedRegistration> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let Ok(data) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<CachedRegistration> = serde_json::from_slice(&data).unwrap_or_default();
+    let cutoff = OffsetDateTime::now_utc()
+        - time::Duration::seconds(DEVICE_CACHE_TTL.as_secs().min(i64::MAX as u64) as i64);
+    entries.retain(|entry| {
+        entry.instance != process_instance()
+            && !entry.egress.is_empty()
+            && !entry.registration.private_key.is_empty()
+            && entry.saved_at.map(|saved| saved >= cutoff).unwrap_or(true)
+    });
+    entries.truncate(DEVICE_CACHE_LIMIT);
+    entries
+}
+
+fn save_devices(path: &str, entries: &[CachedRegistration]) {
+    if path.is_empty() {
+        return;
+    }
+    let Ok(data) = serde_json::to_vec_pretty(entries) else {
+        return;
+    };
+    let _ = crate::config::persistence::save_bytes_atomic(path, &data);
+}
+
+fn trim_devices(devices: &mut Vec<CachedRegistration>) {
+    let cutoff = OffsetDateTime::now_utc()
+        - time::Duration::seconds(DEVICE_CACHE_TTL.as_secs().min(i64::MAX as u64) as i64);
+    devices.retain(|entry| entry.saved_at.map(|saved| saved >= cutoff).unwrap_or(false));
+    if devices.len() > DEVICE_CACHE_LIMIT {
+        devices.sort_by(|left, right| right.saved_at.cmp(&left.saved_at));
+        devices.truncate(DEVICE_CACHE_LIMIT);
+    }
+}
 
 #[derive(Debug)]
 pub struct DuplicateEgress(pub String);
@@ -56,8 +124,11 @@ pub struct Pool {
     stack: Stack,
     registrar: Registrar,
     inner: Mutex<Inner>,
+    devices: Mutex<Vec<CachedRegistration>>,
+    device_file: String,
     notify: Notify,
     create_slots: Arc<Semaphore>,
+    registration_slots: Arc<Semaphore>,
 }
 
 struct WaitGuard<'a> {
@@ -85,19 +156,25 @@ impl Pool {
         }
         let size = options.pool_size.max(1);
         let preload = (size / 2).max(1);
+        let devices = load_devices(&options.device_file);
+        let cached = devices.len();
         let pool = Arc::new(Self {
+            device_file: options.device_file.clone(),
             options,
             stack,
             registrar: Registrar::new(),
             inner: Mutex::new(Inner::default()),
+            devices: Mutex::new(devices),
             notify: Notify::new(),
             create_slots: Arc::new(Semaphore::new(CREATE_CONCURRENCY)),
+            registration_slots: Arc::new(Semaphore::new(REGISTRATION_CONCURRENCY)),
         });
         tracing::info!(
-            "OpenCode WARP/{} pool starting (max {} exits, preloading {})",
+            "OpenCode WARP/{} pool starting (max {} exits, preloading {}, cached {})",
             pool.stack.as_str(),
             size,
-            preload
+            preload,
+            cached
         );
         pool.start_refill();
         Ok(pool)
@@ -134,9 +211,171 @@ impl Pool {
         inner.active.len() < self.desired_locked(inner)
     }
 
+    fn take_cached(&self) -> Option<CachedRegistration> {
+        let mut devices = self.devices.lock();
+        let inner = self.inner.lock();
+        let now = Instant::now();
+        for entry in devices.iter_mut() {
+            if entry.busy || entry.egress.is_empty() {
+                continue;
+            }
+            if inner.reserved.contains(&entry.egress) {
+                continue;
+            }
+            if inner
+                .cooling
+                .get(&entry.egress)
+                .map(|until| *until > now)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            entry.busy = true;
+            return Some(entry.clone());
+        }
+        None
+    }
+
+    fn reserve_egress(&self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        inner.cooling.retain(|_, until| *until > now);
+        if inner.reserved.contains(key) {
+            return false;
+        }
+        if inner
+            .cooling
+            .get(key)
+            .map(|until| *until > now)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        inner.reserved.insert(key.to_string());
+        true
+    }
+
+    fn finish_cached(&self, entry: &CachedRegistration, egress: &str) {
+        let now = OffsetDateTime::now_utc();
+        let mut devices = self.devices.lock();
+        let id = entry.registration.id.as_str();
+        if let Some(current) = devices
+            .iter_mut()
+            .find(|candidate| candidate.registration.id == id && candidate.egress == entry.egress)
+        {
+            current.busy = false;
+            current.egress = egress.to_string();
+            current.instance = process_instance().to_string();
+            current.saved_at = Some(now);
+        } else {
+            devices.push(CachedRegistration {
+                egress: egress.to_string(),
+                instance: process_instance().to_string(),
+                saved_at: Some(now),
+                registration: entry.registration.clone(),
+                busy: false,
+            });
+        }
+        devices.retain(|candidate| candidate.egress != egress || candidate.registration.id == id);
+        trim_devices(&mut devices);
+        save_devices(&self.device_file, &devices);
+    }
+
+    fn drop_cached(&self, entry: &CachedRegistration) {
+        let mut devices = self.devices.lock();
+        devices.retain(|candidate| {
+            !(candidate.registration.id == entry.registration.id
+                && candidate.egress == entry.egress)
+        });
+        save_devices(&self.device_file, &devices);
+    }
+
+    fn remember_registration(&self, exit: &Exit) {
+        let key = exit.egress_key();
+        if key.is_empty() {
+            return;
+        }
+        let mut devices = self.devices.lock();
+        devices.retain(|candidate| candidate.egress != key);
+        devices.push(CachedRegistration {
+            egress: key,
+            instance: process_instance().to_string(),
+            saved_at: Some(OffsetDateTime::now_utc()),
+            registration: exit.registration().clone(),
+            busy: false,
+        });
+        trim_devices(&mut devices);
+        save_devices(&self.device_file, &devices);
+    }
+
+    fn forget_cached_egress(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        let mut devices = self.devices.lock();
+        let before = devices.len();
+        devices.retain(|candidate| candidate.egress != key);
+        if devices.len() != before {
+            save_devices(&self.device_file, &devices);
+        }
+    }
+
     async fn create_exit(self: &Arc<Self>) -> Result<Arc<Exit>> {
         let _permit = self
             .create_slots
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("WARP pool is closed"))?;
+        let started = Instant::now();
+        for _ in 0..4 {
+            let Some(entry) = self.take_cached() else {
+                break;
+            };
+            if self.inner.lock().closed {
+                return Err(anyhow!("WARP pool is closed"));
+            }
+            let source = if self.options.source_ipv6.is_empty() {
+                None
+            } else {
+                Some(random_source(&self.options.source_ipv6)?)
+            };
+            let candidate = match Exit::create(entry.registration.clone(), self.stack, source).await
+            {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    tracing::warn!(
+                        "Discarding cached WARP registration {}: {error}",
+                        entry.registration.id
+                    );
+                    self.drop_cached(&entry);
+                    continue;
+                }
+            };
+            let key = candidate.egress_key();
+            if self.reserve_egress(&key) {
+                self.finish_cached(&entry, &key);
+                tracing::info!(
+                    "OpenCode WARP/{} egress {} restored from cache at {} in {:?}",
+                    candidate.stack.as_str(),
+                    candidate.id,
+                    candidate.egress,
+                    started.elapsed()
+                );
+                return Ok(candidate);
+            }
+            candidate.close();
+            self.drop_cached(&entry);
+            let error = anyhow::Error::new(DuplicateEgress(key.clone()));
+            tracing::warn!("Discarding cached WARP exit {}: {error}", candidate.id);
+        }
+        if self.inner.lock().closed {
+            return Err(anyhow!("WARP pool is closed"));
+        }
+        let _registration_permit = self
+            .registration_slots
             .acquire()
             .await
             .map_err(|_| anyhow!("WARP pool is closed"))?;
@@ -153,19 +392,8 @@ impl Pool {
             };
             let candidate = Exit::create(registration, self.stack, source).await?;
             let key = candidate.egress_key();
-            let now = Instant::now();
-            let mut inner = self.inner.lock();
-            inner.cooling.retain(|_, until| *until > now);
-            let usable = !key.is_empty()
-                && !inner.reserved.contains(&key)
-                && inner
-                    .cooling
-                    .get(&key)
-                    .map(|until| *until <= now)
-                    .unwrap_or(true);
-            if usable {
-                inner.reserved.insert(key.clone());
-                drop(inner);
+            if self.reserve_egress(&key) {
+                self.remember_registration(&candidate);
                 tracing::info!(
                     "OpenCode WARP/{} egress {} ready at {}",
                     candidate.stack.as_str(),
@@ -174,7 +402,6 @@ impl Pool {
                 );
                 return Ok(candidate);
             }
-            drop(inner);
             let error = anyhow::Error::new(DuplicateEgress(key.clone()));
             tracing::warn!("Discarding duplicate WARP exit {}: {error}", candidate.id);
             candidate.close();
@@ -265,6 +492,7 @@ impl Pool {
     }
 
     fn penalize_for(self: &Arc<Self>, bad: &Arc<Exit>, reason: &str, cooldown: Duration) {
+        let mut cooled = String::new();
         {
             let mut inner = self.inner.lock();
             if inner.closed {
@@ -280,6 +508,7 @@ impl Pool {
             if !key.is_empty() {
                 inner.cooling.insert(key.clone(), Instant::now() + cooldown);
                 inner.reserved.remove(&key);
+                cooled = key;
             }
             inner.active.remove(index);
             if inner.next >= inner.active.len() {
@@ -287,6 +516,7 @@ impl Pool {
             }
             self.notify.notify_waiters();
         }
+        self.forget_cached_egress(&cooled);
         tracing::warn!("Rotating OpenCode WARP egress {} ({})", bad.id, reason);
         let pool = self.clone();
         let old = bad.clone();
@@ -325,6 +555,8 @@ impl Pool {
                 drop(inner);
                 if !restored {
                     old.retire();
+                } else {
+                    self.remember_registration(&old);
                 }
                 if let Some(pause) = registration_pause(&error) {
                     tracing::info!("OpenCode WARP replacement paused for {:?}", pause);

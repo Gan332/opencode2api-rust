@@ -25,6 +25,7 @@ pub struct Exit {
     pub egress: IpAddr,
     pub stack: Stack,
     pub endpoints: Vec<String>,
+    registration: Registration,
     tunnel: Arc<Tunnel>,
     refs: Mutex<i64>,
     retired: AtomicBool,
@@ -88,10 +89,11 @@ impl Exit {
             }
         };
         Ok(Arc::new(Self {
-            id: registration.id,
+            id: registration.id.clone(),
             egress,
             stack,
             endpoints,
+            registration,
             tunnel,
             refs: Mutex::new(0),
             retired: AtomicBool::new(false),
@@ -115,6 +117,10 @@ impl Exit {
 
     pub fn tunnel(&self) -> &Arc<Tunnel> {
         &self.tunnel
+    }
+
+    pub fn registration(&self) -> &Registration {
+        &self.registration
     }
 
     pub fn add_ref(&self) -> bool {

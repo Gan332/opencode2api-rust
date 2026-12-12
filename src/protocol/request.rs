@@ -338,25 +338,7 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                 let Some(tool) = raw.as_object() else {
                     bail!("tools[{i}] must be an object");
                 };
-                let tool_value = Value::Object(tool.clone());
-                match string_of(&tool_value, "type").as_str() {
-                    "function" => request.tools.push(BridgeTool {
-                        name: string_of(&tool_value, "name"),
-                        description: string_of(&tool_value, "description"),
-                        schema: tool.get("parameters").cloned().unwrap_or(Value::Null),
-                        strict: tool.get("strict").and_then(Value::as_bool).unwrap_or(false),
-                    }),
-                    "custom" => {
-                        let name = string_of(&tool_value, "name");
-                        request.tools.push(BridgeTool {
-                            name: name.clone(),
-                            description: string_of(&tool_value, "description"),
-                            schema: custom_tool_schema(&name),
-                            strict: false,
-                        });
-                    }
-                    _ => continue,
-                }
+                append_responses_tool(&Value::Object(tool.clone()), 0, &mut request);
             }
             request.tool_choice =
                 decode_responses_tool_choice(input.get("tool_choice").unwrap_or(&Value::Null));
@@ -452,6 +434,40 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
         }
     }
     Ok(request)
+}
+
+fn append_responses_tool(tool: &Value, depth: usize, request: &mut BridgeRequest) {
+    match string_of(tool, "type").as_str() {
+        "function" => request.tools.push(BridgeTool {
+            name: string_of(tool, "name"),
+            description: string_of(tool, "description"),
+            schema: tool
+                .as_object()
+                .and_then(|map| map.get("parameters"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            strict: tool
+                .as_object()
+                .and_then(|map| map.get("strict"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "custom" => {
+            let name = string_of(tool, "name");
+            request.tools.push(BridgeTool {
+                name: name.clone(),
+                description: string_of(tool, "description"),
+                schema: custom_tool_schema(&name),
+                strict: false,
+            });
+        }
+        "namespace" if depth == 0 => {
+            for raw in jsonutil::slice_at(tool, &["tools"]) {
+                append_responses_tool(&raw, depth + 1, request);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn anthropic_reasoning(input: &Value) -> Value {

@@ -21,6 +21,7 @@ pub struct ToolRenames {
     custom: BTreeSet<String>,
     by_case: BTreeMap<String, String>,
     by_shape: BTreeMap<String, String>,
+    native: BTreeMap<String, String>,
     transforms: BTreeMap<String, ArgumentTransform>,
 }
 
@@ -43,7 +44,7 @@ impl ToolRenames {
     }
 
     pub fn noop(&self) -> bool {
-        self.to_wire.is_empty() && self.custom.is_empty()
+        self.to_wire.is_empty() && self.custom.is_empty() && self.native.is_empty()
     }
 
     pub fn count(&self) -> usize {
@@ -121,6 +122,33 @@ impl ToolRenames {
 
     pub fn custom(&self, client: &str) -> bool {
         self.custom.contains(client)
+    }
+
+    pub fn declare_namespace(&mut self, client: &str, namespace: &str) {
+        if client.is_empty() || namespace.is_empty() {
+            return;
+        }
+        self.native
+            .entry(client.to_string())
+            .or_insert_with(|| namespace.to_string());
+    }
+
+    pub fn declared(&self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        self.to_wire.contains_key(name) || self.native.contains_key(name)
+    }
+
+    pub fn namespace(&self, name: &str) -> Option<String> {
+        if name.is_empty() || self.native.is_empty() {
+            return None;
+        }
+        if let Some(namespace) = self.native.get(name) {
+            return Some(namespace.clone());
+        }
+        let (client, _) = self.resolve(name);
+        self.native.get(&client).cloned()
     }
 
     pub fn add(&mut self, client: &str, wire: &str) {
@@ -239,6 +267,40 @@ pub fn custom_tool_names(payload: &Value, protocol: crate::protocol::Protocol) -
         }
     }
     names
+}
+
+/// Lists the namespace each client tool was declared under in a Responses
+/// request. Codex wraps its native tools in a `type: "namespace"` entry; a
+/// cross-protocol bridge drops the wrapper, so the map lets responses carry
+/// the namespace back on every call.
+pub fn client_tool_namespaces(
+    payload: &Value,
+    protocol: crate::protocol::Protocol,
+) -> BTreeMap<String, String> {
+    let mut namespaces = BTreeMap::new();
+    if protocol != crate::protocol::Protocol::Responses {
+        return namespaces;
+    }
+    for raw in slice_at(payload, &["tools"]) {
+        if string_of(&raw, "type") != "namespace" {
+            continue;
+        }
+        let namespace = string_at(&raw, &["name"]);
+        if namespace.is_empty() {
+            continue;
+        }
+        for inner in slice_at(&raw, &["tools"]) {
+            match string_of(&inner, "type").as_str() {
+                "" | "function" | "custom" => {}
+                _ => continue,
+            }
+            let name = string_at(&inner, &["name"]);
+            if !name.is_empty() {
+                namespaces.entry(name).or_insert_with(|| namespace.clone());
+            }
+        }
+    }
+    namespaces
 }
 
 /// Builds the opaque wire name for one client tool.

@@ -260,21 +260,32 @@ pub fn encode_bridge_response(
             }
             for tool in &response.tools {
                 let (name, arguments) = resolve_tool_call(renames, tool);
+                let namespace = renames
+                    .namespace(&name)
+                    .map(|namespace| {
+                        format!(
+                            "\"namespace\":{},",
+                            serde_json::to_string(&namespace).unwrap_or_else(|_| "\"\"".into())
+                        )
+                    })
+                    .unwrap_or_default();
                 if renames.is_custom(&tool.name) {
                     output.push(jsonutil::parse_json_or_string(&format!(
-                        "{{\"id\":{},\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},\"input\":{}}}",
+                        "{{\"id\":{},\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},{} \"input\":{}}}",
                         serde_json::to_string(&identity::random_id("ctc", 12)).unwrap_or_else(|_| "\"\"".into()),
                         serde_json::to_string(&tool.id).unwrap_or_else(|_| "\"\"".into()),
                         serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into()),
+                        namespace,
                         serde_json::to_string(&freeform_tool_input(&arguments)).unwrap_or_else(|_| "\"\"".into())
                     )));
                     continue;
                 }
                 output.push(jsonutil::parse_json_or_string(&format!(
-                    "{{\"id\":{},\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},\"arguments\":{}}}",
+                    "{{\"id\":{},\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},{} \"arguments\":{}}}",
                     serde_json::to_string(&identity::random_id("fc", 12)).unwrap_or_else(|_| "\"\"".into()),
                     serde_json::to_string(&tool.id).unwrap_or_else(|_| "\"\"".into()),
                     serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into()),
+                    namespace,
                     serde_json::to_string(&arguments).unwrap_or_else(|_| "\"{}\"".into())
                 )));
             }
@@ -609,14 +620,32 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
                         item.insert("input".into(), Value::String(input));
                         item.remove("arguments");
                         item.insert("type".into(), Value::String("custom_tool_call".into()));
+                        stamp_tool_namespace(item, renames);
                         return true;
                     }
                 }
-                renamed
+                stamp_tool_namespace(item, renames) || renamed
             }
-            "custom_tool_call" => rename(item, renames),
+            "custom_tool_call" => {
+                let renamed = rename(item, renames);
+                stamp_tool_namespace(item, renames) || renamed
+            }
             _ => false,
         }
+    }
+
+    fn stamp_tool_namespace(item: &mut JMap, renames: &ToolRenames) -> bool {
+        let Some(name) = item.get("name").and_then(Value::as_str).map(str::to_string) else {
+            return false;
+        };
+        let Some(namespace) = renames.namespace(&name) else {
+            return false;
+        };
+        if item.get("namespace").and_then(Value::as_str) == Some(namespace.as_str()) {
+            return false;
+        }
+        item.insert("namespace".into(), Value::String(namespace));
+        true
     }
 
     fn rename_call_list(container: &mut JMap, renames: &ToolRenames) -> bool {

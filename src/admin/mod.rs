@@ -791,7 +791,20 @@ async fn monitor_snapshot(State(server): State<Arc<Server>>, headers: HeaderMap)
     if let Err(response) = server.require_session(&headers) {
         return response;
     }
-    json_response(StatusCode::OK, &json!(server.monitor.snapshot()), "")
+    let metrics = server.monitor.snapshot();
+    let usage = metrics.usage.clone();
+    let upstream = metrics.upstream.clone();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "version": crate::buildinfo::VERSION,
+            "metrics": metrics,
+            "usage": usage,
+            "upstream": upstream,
+            "resources": server.manager.resources(),
+        }),
+        "",
+    )
 }
 
 async fn debug_models(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {

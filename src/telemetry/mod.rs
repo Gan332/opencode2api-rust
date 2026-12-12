@@ -61,6 +61,14 @@ impl TokenCounts {
         self.reasoning_tokens += positive(usage.reasoning);
         self.total_tokens += positive(usage.total);
     }
+
+    pub fn merge(&mut self, other: &TokenCounts) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cached_tokens += other.cached_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+        self.total_tokens += other.total_tokens;
+    }
 }
 
 fn positive(value: i64) -> u64 {
@@ -136,6 +144,10 @@ fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpstreamRequest {
     #[serde(with = "time::serde::rfc3339")]
@@ -171,38 +183,88 @@ pub struct UpstreamSnapshot {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MetricSummary {
-    pub requests: u64,
-    pub success: u64,
-    pub errors: u64,
-    pub success_rate: f64,
-    pub average_ms: f64,
-    pub p50_ms: u64,
-    pub p95_ms: u64,
-    pub p99_ms: u64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct MetricSeries {
     pub total: u64,
     pub success: u64,
     pub errors: u64,
+    pub success_rate: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub average_ms: f64,
-    pub endpoints: BTreeMap<String, u64>,
-    pub statuses: BTreeMap<String, u64>,
-    pub models: BTreeMap<String, u64>,
-    pub tiers: BTreeMap<String, u64>,
-    pub channels: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub p50_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub p95_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub p99_ms: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MetricSeries {
+    #[serde(with = "time::serde::rfc3339")]
+    pub minute: OffsetDateTime,
+    pub total: u64,
+    pub success: u64,
+    pub errors: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    pub usage_reported: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MonitorSnapshot {
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
     pub uptime_seconds: i64,
-    pub active: i64,
+    pub active_requests: i64,
     pub active_streams: i64,
     pub lifetime: MetricSummary,
-    pub last_hour: MetricSeries,
+    pub last_hour: MetricSummary,
+    pub series: Vec<MetricSeries>,
+    pub endpoints: BTreeMap<String, u64>,
+    pub models: BTreeMap<String, u64>,
+    pub tiers: BTreeMap<String, u64>,
+    pub statuses: BTreeMap<String, u64>,
     pub usage: UsageSnapshot,
     pub upstream: UpstreamSnapshot,
+}
+
+impl Default for MetricSeries {
+    fn default() -> Self {
+        Self {
+            minute: OffsetDateTime::UNIX_EPOCH,
+            total: 0,
+            success: 0,
+            errors: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            usage_reported: 0,
+        }
+    }
+}
+
+impl Default for MonitorSnapshot {
+    fn default() -> Self {
+        Self {
+            started_at: OffsetDateTime::UNIX_EPOCH,
+            uptime_seconds: 0,
+            active_requests: 0,
+            active_streams: 0,
+            lifetime: MetricSummary::default(),
+            last_hour: MetricSummary::default(),
+            series: Vec::new(),
+            endpoints: BTreeMap::new(),
+            models: BTreeMap::new(),
+            tiers: BTreeMap::new(),
+            statuses: BTreeMap::new(),
+            usage: UsageSnapshot::default(),
+            upstream: UpstreamSnapshot::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -218,14 +280,21 @@ struct MetricBucket {
     models: BTreeMap<String, u64>,
     tiers: BTreeMap<String, u64>,
     channels: BTreeMap<String, u64>,
+    usage: UsagePeriod,
+}
+
+#[derive(Default)]
+struct AttemptBucket {
+    minute: i64,
+    aggregate: AttemptAggregate,
 }
 
 struct MetricsInner {
     lifetime: MetricBucket,
     buckets: Vec<MetricBucket>,
     lifetime_usage: UsagePeriod,
-    hour_usage: UsagePeriod,
     attempt_lifetime: AttemptAggregate,
+    attempt_buckets: Vec<AttemptBucket>,
     recent_requests: Vec<UpstreamRequest>,
     recent_attempts: Vec<UpstreamAttempt>,
 }
@@ -258,8 +327,8 @@ impl Metrics {
                 lifetime: MetricBucket::default(),
                 buckets: (0..60).map(|_| MetricBucket::default()).collect(),
                 lifetime_usage: UsagePeriod::default(),
-                hour_usage: UsagePeriod::default(),
                 attempt_lifetime: AttemptAggregate::default(),
+                attempt_buckets: (0..60).map(|_| AttemptBucket::default()).collect(),
                 recent_requests: Vec::new(),
                 recent_attempts: Vec::new(),
             }),
@@ -295,129 +364,176 @@ impl Metrics {
         let minute = now.unix_timestamp() / 60;
         let mut inner = self.inner.lock();
         let bucket_index = (minute.rem_euclid(60)) as usize;
-        {
-            let MetricsInner {
-                lifetime, buckets, ..
-            } = &mut *inner;
-            let bucket = &mut buckets[bucket_index];
-            if bucket.minute != minute {
-                *bucket = MetricBucket::default();
-                bucket.minute = minute;
-            }
-            record_bucket(lifetime, endpoint, status, duration, meta, success);
-            record_bucket(bucket, endpoint, status, duration, meta, success);
+        let MetricsInner {
+            lifetime,
+            buckets,
+            lifetime_usage,
+            recent_requests,
+            ..
+        } = &mut *inner;
+        let bucket = &mut buckets[bucket_index];
+        if bucket.minute != minute {
+            *bucket = MetricBucket::default();
+            bucket.minute = minute;
         }
+        record_bucket(lifetime, endpoint, status, duration, meta, success);
+        record_bucket(bucket, endpoint, status, duration, meta, success);
         if !meta.tier.is_empty() {
-            let usage = &mut inner.lifetime_usage;
-            usage.requests += 1;
-            if meta.usage_reported {
-                usage.reported += 1;
-                usage.tokens.add(meta.usage);
-                if !meta.model.is_empty() {
-                    usage
-                        .models
-                        .entry(meta.model.clone())
-                        .or_default()
-                        .add(meta.usage);
-                }
-                if !meta.tier.is_empty() {
-                    usage
-                        .tiers
-                        .entry(meta.tier.clone())
-                        .or_default()
-                        .add(meta.usage);
-                }
-                if !meta.session.is_empty() {
-                    usage
-                        .sessions
-                        .entry(meta.session.clone())
-                        .or_default()
-                        .add(meta.usage);
-                }
-                let key = if meta.server_key_id.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    meta.server_key_id.clone()
-                };
-                let entry = usage.server_keys.entry(key).or_default();
-                entry.requests += 1;
-                entry.tokens.add(meta.usage);
-            }
+            record_usage(lifetime_usage, meta);
+            record_usage(&mut bucket.usage, meta);
             if !meta.request.is_empty() && !meta.model.is_empty() {
-                inner.recent_requests.push(UpstreamRequest {
+                let channel = if meta.channel.is_empty() {
+                    "not_routed".to_string()
+                } else {
+                    meta.channel.clone()
+                };
+                let key_id = if meta.anonymous {
+                    "anonymous".to_string()
+                } else {
+                    meta.key_id.clone()
+                };
+                let outcome = if meta.outcome.is_empty() {
+                    request_outcome(status, &channel)
+                } else {
+                    meta.outcome.clone()
+                };
+                recent_requests.retain(|request| request.time >= now - time::Duration::hours(1));
+                recent_requests.push(UpstreamRequest {
                     time: now,
                     request_id: meta.request.clone(),
                     session: meta.session.clone(),
                     server_key_id: meta.server_key_id.clone(),
                     model: meta.model.clone(),
                     tier: meta.tier.clone(),
-                    key_id: meta.key_id.clone(),
-                    channel: meta.channel.clone(),
+                    key_id,
+                    channel,
                     anonymous: meta.anonymous,
                     proxy_node: meta.proxy.clone(),
                     attempts: meta.attempts,
                     status: status as i64,
                     duration_ms: duration.as_millis() as i64,
                     success,
-                    outcome: meta.outcome.clone(),
+                    outcome,
                 });
-                trim(&mut inner.recent_requests, 10000);
+                trim(recent_requests, 10000);
             }
         }
     }
 
     pub fn record_attempt(&self, attempt: UpstreamAttempt) {
         let mut inner = self.inner.lock();
+        let minute = attempt.time.unix_timestamp() / 60;
+        let index = minute.rem_euclid(60) as usize;
         add_attempt(&mut inner.attempt_lifetime, &attempt);
+        let bucket = &mut inner.attempt_buckets[index];
+        if bucket.minute != minute {
+            *bucket = AttemptBucket::default();
+            bucket.minute = minute;
+        }
+        add_attempt(&mut bucket.aggregate, &attempt);
+        inner
+            .recent_attempts
+            .retain(|item| item.time >= attempt.time - time::Duration::hours(1));
         inner.recent_attempts.push(attempt);
         trim(&mut inner.recent_attempts, 20000);
     }
 
     pub fn snapshot(&self) -> MonitorSnapshot {
+        let now = OffsetDateTime::now_utc();
+        let now_minute = now.unix_timestamp() / 60;
         let inner = self.inner.lock();
         let mut totals = MetricBucket::default();
-        let mut hour = MetricSeries::default();
-        for bucket in &inner.buckets {
-            totals.total += bucket.total;
-            totals.success += bucket.success;
-            totals.errors += bucket.errors;
-            totals.duration += bucket.duration;
-            for index in 0..11 {
-                totals.histogram[index] += bucket.histogram[index];
+        let mut endpoints = BTreeMap::new();
+        let mut models = BTreeMap::new();
+        let mut tiers = BTreeMap::new();
+        let mut statuses = BTreeMap::new();
+        let mut series = Vec::with_capacity(60);
+        let mut usage_hour = UsagePeriod::default();
+        let mut upstream_hour = AttemptAggregate::default();
+        for offset in (0..60).rev() {
+            let minute = now_minute - offset;
+            let bucket = &inner.buckets[minute.rem_euclid(60) as usize];
+            let mut entry = MetricSeries {
+                minute: OffsetDateTime::from_unix_timestamp(minute * 60)
+                    .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                ..Default::default()
+            };
+            if bucket.minute == minute {
+                entry.total = bucket.total;
+                entry.success = bucket.success;
+                entry.errors = bucket.errors;
+                entry.input_tokens = bucket.usage.tokens.input_tokens;
+                entry.output_tokens = bucket.usage.tokens.output_tokens;
+                entry.cached_tokens = bucket.usage.tokens.cached_tokens;
+                entry.reasoning_tokens = bucket.usage.tokens.reasoning_tokens;
+                entry.total_tokens = bucket.usage.tokens.total_tokens;
+                entry.usage_reported = bucket.usage.reported;
+                totals.total += bucket.total;
+                totals.success += bucket.success;
+                totals.errors += bucket.errors;
+                totals.duration += bucket.duration;
+                for (total, count) in totals.histogram.iter_mut().zip(bucket.histogram.iter()) {
+                    *total += count;
+                }
+                merge_counts(&mut endpoints, &bucket.endpoints);
+                merge_counts(&mut models, &bucket.models);
+                merge_counts(&mut tiers, &bucket.tiers);
+                merge_counts(&mut statuses, &bucket.statuses);
+                merge_usage_period(&mut usage_hour, &bucket.usage);
             }
-            merge_counts(&mut hour.endpoints, &bucket.endpoints);
-            merge_counts(&mut hour.statuses, &bucket.statuses);
-            merge_counts(&mut hour.models, &bucket.models);
-            merge_counts(&mut hour.tiers, &bucket.tiers);
-            merge_counts(&mut hour.channels, &bucket.channels);
+            let attempt = &inner.attempt_buckets[minute.rem_euclid(60) as usize];
+            if attempt.minute == minute {
+                merge_attempt_aggregate(&mut upstream_hour, &attempt.aggregate);
+            }
+            series.push(entry);
         }
-        hour.total = totals.total;
-        hour.success = totals.success;
-        hour.errors = totals.errors;
-        hour.average_ms = average(totals.duration, totals.total);
-        hour.average_ms = average(totals.duration, totals.total);
         let lifetime_total = inner.lifetime.total;
         let lifetime_duration = inner.lifetime.duration;
         let mut usage_lifetime = inner.lifetime_usage.clone();
         finalize_usage(&mut usage_lifetime);
-        let mut usage_hour = inner.hour_usage.clone();
         finalize_usage(&mut usage_hour);
         let mut attempt_lifetime = inner.attempt_lifetime.clone();
         finalize_attempts(&mut attempt_lifetime);
-        let mut recent_requests = inner.recent_requests.clone();
+        finalize_attempts(&mut upstream_hour);
+        let cutoff = now - time::Duration::hours(1);
+        let mut recent_requests: Vec<UpstreamRequest> = inner
+            .recent_requests
+            .iter()
+            .filter(|request| request.time >= cutoff)
+            .cloned()
+            .collect();
         if recent_requests.len() > RECENT_LIMIT {
             recent_requests = recent_requests.split_off(recent_requests.len() - RECENT_LIMIT);
         }
-        let mut recent_attempts = inner.recent_attempts.clone();
+        let mut recent_attempts: Vec<UpstreamAttempt> = inner
+            .recent_attempts
+            .iter()
+            .filter(|attempt| attempt.time >= cutoff)
+            .cloned()
+            .collect();
         if recent_attempts.len() > RECENT_LIMIT {
             recent_attempts = recent_attempts.split_off(recent_attempts.len() - RECENT_LIMIT);
         }
+        let mut last_hour = MetricSummary {
+            total: totals.total,
+            success: totals.success,
+            errors: totals.errors,
+            success_rate: rate(totals.success, totals.total),
+            average_ms: average(totals.duration, totals.total),
+            ..Default::default()
+        };
+        if totals.total > 0 {
+            last_hour.p50_ms = percentile(&totals.histogram, totals.total, 0.50);
+            last_hour.p95_ms = percentile(&totals.histogram, totals.total, 0.95);
+            last_hour.p99_ms = percentile(&totals.histogram, totals.total, 0.99);
+        }
         MonitorSnapshot {
+            started_at: self.started,
             uptime_seconds: (OffsetDateTime::now_utc() - self.started).whole_seconds(),
-            active: self.active.load(Ordering::Relaxed),
+            active_requests: self.active.load(Ordering::Relaxed),
             active_streams: self.active_streams.load(Ordering::Relaxed),
             lifetime: MetricSummary {
-                requests: lifetime_total,
+                total: lifetime_total,
                 success: inner.lifetime.success,
                 errors: inner.lifetime.errors,
                 success_rate: rate(inner.lifetime.success, lifetime_total),
@@ -426,14 +542,19 @@ impl Metrics {
                 p95_ms: percentile(&inner.lifetime.histogram, lifetime_total, 0.95),
                 p99_ms: percentile(&inner.lifetime.histogram, lifetime_total, 0.99),
             },
-            last_hour: hour,
+            last_hour,
+            series,
+            endpoints,
+            models,
+            tiers,
+            statuses,
             usage: UsageSnapshot {
                 lifetime: usage_lifetime,
                 last_hour: usage_hour,
             },
             upstream: UpstreamSnapshot {
                 lifetime: attempt_lifetime,
-                last_hour: inner.attempt_lifetime.clone(),
+                last_hour: upstream_hour,
                 requests: recent_requests,
                 recent: recent_attempts,
             },
@@ -447,7 +568,16 @@ impl Metrics {
         BTreeMap<String, ServerKeyUsage>,
     ) {
         let inner = self.inner.lock();
-        (inner.lifetime_usage.server_keys.clone(), BTreeMap::new())
+        let now_minute = OffsetDateTime::now_utc().unix_timestamp() / 60;
+        let mut window = BTreeMap::new();
+        for offset in 0..60 {
+            let minute = now_minute - offset;
+            let bucket = &inner.buckets[minute.rem_euclid(60) as usize];
+            if bucket.minute == minute {
+                merge_server_keys(&mut window, &bucket.usage.server_keys);
+            }
+        }
+        (inner.lifetime_usage.server_keys.clone(), window)
     }
 }
 
@@ -525,6 +655,111 @@ fn finalize_usage(usage: &mut UsagePeriod) {
     } else {
         usage.reported as f64 / usage.requests as f64
     };
+}
+
+fn record_usage(target: &mut UsagePeriod, meta: &RequestMeta) {
+    target.requests += 1;
+    if meta.usage_reported {
+        target.reported += 1;
+    }
+    target.tokens.add(meta.usage);
+    if !meta.model.is_empty() {
+        target
+            .models
+            .entry(meta.model.clone())
+            .or_default()
+            .add(meta.usage);
+    }
+    if !meta.tier.is_empty() {
+        target
+            .tiers
+            .entry(meta.tier.clone())
+            .or_default()
+            .add(meta.usage);
+    }
+    if !meta.session.is_empty() {
+        target
+            .sessions
+            .entry(meta.session.clone())
+            .or_default()
+            .add(meta.usage);
+    }
+    if !meta.server_key_id.is_empty() {
+        let entry = target
+            .server_keys
+            .entry(meta.server_key_id.clone())
+            .or_default();
+        entry.requests += 1;
+        entry.tokens.add(meta.usage);
+    }
+}
+
+fn merge_usage_period(target: &mut UsagePeriod, source: &UsagePeriod) {
+    target.requests += source.requests;
+    target.reported += source.reported;
+    target.tokens.merge(&source.tokens);
+    merge_token_counts(&mut target.models, &source.models);
+    merge_token_counts(&mut target.tiers, &source.tiers);
+    merge_token_counts(&mut target.sessions, &source.sessions);
+    merge_server_keys(&mut target.server_keys, &source.server_keys);
+}
+
+fn merge_token_counts(
+    target: &mut BTreeMap<String, TokenCounts>,
+    source: &BTreeMap<String, TokenCounts>,
+) {
+    for (key, value) in source {
+        target.entry(key.clone()).or_default().merge(value);
+    }
+}
+
+fn merge_server_keys(
+    target: &mut BTreeMap<String, ServerKeyUsage>,
+    source: &BTreeMap<String, ServerKeyUsage>,
+) {
+    for (key, value) in source {
+        let entry = target.entry(key.clone()).or_default();
+        entry.requests += value.requests;
+        entry.tokens.merge(&value.tokens);
+    }
+}
+
+fn merge_attempt_aggregate(target: &mut AttemptAggregate, source: &AttemptAggregate) {
+    target.counts.total += source.counts.total;
+    target.counts.success += source.counts.success;
+    target.counts.failed += source.counts.failed;
+    merge_attempt_counts(&mut target.tiers, &source.tiers);
+    merge_attempt_counts(&mut target.channels, &source.channels);
+    merge_attempt_counts(&mut target.keys, &source.keys);
+    target.success_rate = rate(target.counts.success, target.counts.total);
+}
+
+fn merge_attempt_counts(
+    target: &mut BTreeMap<String, AttemptCounts>,
+    source: &BTreeMap<String, AttemptCounts>,
+) {
+    for (key, value) in source {
+        let entry = target.entry(key.clone()).or_default();
+        entry.total += value.total;
+        entry.success += value.success;
+        entry.failed += value.failed;
+    }
+}
+
+fn request_outcome(status: u16, channel: &str) -> String {
+    if channel.is_empty() || channel == "not_routed" {
+        return "not_routed".into();
+    }
+    if (200..400).contains(&status) {
+        return "success".into();
+    }
+    if (400..500).contains(&status) {
+        return "client_error".into();
+    }
+    if status >= 500 {
+        return "server_error".into();
+    }
+    "unknown".into()
 }
 
 fn merge_counts(target: &mut BTreeMap<String, u64>, source: &BTreeMap<String, u64>) {

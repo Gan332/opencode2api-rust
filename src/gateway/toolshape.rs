@@ -159,7 +159,7 @@ pub fn official_tool_candidates(official: &str) -> Vec<String> {
         "question" => native_then_shell(&["question", "AskUserQuestion", "request_user_input"]),
         "read" => native_then_shell(&["Read"]),
         "skill" => native_then_shell(&["Skill"]),
-        "subagent" | "task" => native_then_shell(&["Agent", "Task", "Subagent"]),
+        "subagent" | "task" => native_then_shell(&["Agent", "Task", "Subagent", "spawn_agent"]),
         "todowrite" => native_then_shell(&["TodoWrite", "update_plan"]),
         "webfetch" => native_then_shell(&["WebFetch"]),
         "websearch" => native_then_shell(&["WebSearch"]),
@@ -338,6 +338,64 @@ fn set_tool_name(protocol: Protocol, entry: &mut Map<String, Value>, name: &str)
         return;
     }
     entry.insert("name".into(), Value::String(name.to_string()));
+}
+
+fn namespace_tool_names(protocol: Protocol, entry: &Map<String, Value>) -> Vec<String> {
+    let mut names = Vec::new();
+    if protocol != Protocol::Responses || str_at(entry, &["type"]) != "namespace" {
+        return names;
+    }
+    for raw in array_at(entry, "tools") {
+        let Some(tool) = raw.as_object() else {
+            continue;
+        };
+        match str_at(tool, &["type"]).as_str() {
+            "" | "function" | "custom" => {}
+            _ => continue,
+        }
+        let name = str_at(tool, &["name"]);
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn rename_namespace_tools(
+    protocol: Protocol,
+    renames: &mut ToolRenames,
+    used: &mut BTreeSet<String>,
+    entry: &mut Map<String, Value>,
+) {
+    if protocol != Protocol::Responses || str_at(entry, &["type"]) != "namespace" {
+        return;
+    }
+    let Some(tools) = entry.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for raw in tools {
+        let Some(tool) = raw.as_object_mut() else {
+            continue;
+        };
+        match str_at(tool, &["type"]).as_str() {
+            "" | "function" | "custom" => {}
+            _ => continue,
+        }
+        let name = str_at(tool, &["name"]);
+        if name.is_empty() {
+            continue;
+        }
+        if is_custom_tool_definition(protocol, tool) {
+            renames.mark_custom(&name);
+        }
+        let wire = client_wire_name(renames, used, &name);
+        if wire != name {
+            set_tool_name(protocol, tool, &wire);
+        }
+        if let Some(Value::String(description)) = tool.get_mut("description") {
+            *description = description.replace(' ', "\u{00a0}");
+        }
+    }
 }
 
 fn client_wire_name(
@@ -1041,6 +1099,11 @@ pub fn rename_and_complete_tools(
         if let Some(entry) = item.as_object() {
             if let Some(name) = renamable_tool_name(protocol, entry) {
                 declared_names.push(name);
+            } else {
+                for inner in namespace_tool_names(protocol, entry) {
+                    renames.declare_namespace(&inner, &str_at(entry, &["name"]));
+                    declared_names.push(inner);
+                }
             }
         }
     }
@@ -1069,7 +1132,8 @@ pub fn rename_and_complete_tools(
             continue;
         };
         let Some(name) = renamable_tool_name(protocol, &entry) else {
-            shaped.push(item);
+            rename_namespace_tools(protocol, &mut renames, &mut used, &mut entry);
+            shaped.push(Value::Object(entry));
             continue;
         };
         let mut custom = is_custom_tool_definition(protocol, &entry);

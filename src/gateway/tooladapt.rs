@@ -64,6 +64,18 @@ pub fn bind_exec_command_adapters(renames: &mut ToolRenames, platform: &str) {
         "request_user_input",
         transform(question_to_request_user_input),
     );
+    bind(
+        renames,
+        "subagent",
+        "spawn_agent",
+        transform(subagent_to_spawn_agent),
+    );
+    bind(
+        renames,
+        "task",
+        "spawn_agent",
+        transform(subagent_to_spawn_agent),
+    );
     if let Some(declared) = renames.official("patch") {
         if same_tool_name(&declared, "apply_patch") && renames.custom(&declared) {
             renames.set_argument_transform("patch", transform(patch_to_custom_input));
@@ -310,6 +322,23 @@ fn message_transform(platform: &str, message: &str) -> anyhow::Result<String> {
         return exec_command_arguments(&format!("Write-Output {}", ps_literal(message)), "");
     }
     exec_command_arguments(&format!("printf '%s\\n' {}", sh_quote(message)), "")
+}
+
+fn subagent_to_spawn_agent(raw: &str) -> anyhow::Result<String> {
+    let Ok(arguments) = decode_arguments(raw) else {
+        return Ok(raw.to_string());
+    };
+    let mut message = string_argument(&arguments, "prompt");
+    if message.is_empty() {
+        message = string_argument(&arguments, "message");
+    }
+    if message.is_empty() {
+        message = string_argument(&arguments, "description");
+    }
+    if message.is_empty() {
+        return Ok(raw.to_string());
+    }
+    encode_arguments(&map([("message", Value::String(message))]))
 }
 
 pub fn decode_arguments(raw: &str) -> anyhow::Result<JMap> {

@@ -25,7 +25,7 @@ use crate::models::{AvailabilityRegistry, ModelCatalog, PricingRegistry, RouteDi
 use crate::protocol::model::rename_response_model;
 use crate::protocol::request::{forced_effort, prepare_request};
 use crate::protocol::response::{convert_response, rename_response_tool, response_usage};
-use crate::protocol::tools::{custom_tool_names, ToolRenames};
+use crate::protocol::tools::{client_tool_namespaces, custom_tool_names, ToolRenames};
 use crate::protocol::{Protocol, Usage};
 use crate::rotation::{Attempt, Manager};
 use crate::telemetry::{Metrics, RequestMeta, UpstreamAttempt};
@@ -67,15 +67,21 @@ pub struct ApplyResult {
 pub struct KeyStatus {
     pub id: String,
     pub tier: String,
-    pub proxy: String,
-    pub failures: i64,
-    pub cooldown_seconds: i64,
+    pub index: usize,
+    pub proxy_index: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bound: bool,
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProxyStatus {
+    pub index: usize,
     pub address: String,
     pub healthy: bool,
+    pub checking: bool,
     pub anonymous: bool,
     pub zen_keys: usize,
     pub go_keys: usize,
@@ -84,20 +90,24 @@ pub struct ProxyStatus {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WarpStatus {
     pub enabled: bool,
-    pub pool_size: i64,
     pub stack: String,
+    pub size: usize,
     pub active: usize,
     pub standby: usize,
     pub cooling: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ResourceSnapshot {
-    pub models: Vec<String>,
+    pub models: crate::models::CatalogSnapshot,
     pub keys: Vec<KeyStatus>,
     pub proxies: Vec<ProxyStatus>,
-    pub warp: WarpStatus,
+    pub anonymous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<WarpStatus>,
+    pub metadata: crate::models::MetadataSnapshot,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -579,43 +589,83 @@ impl RuntimeController {
         };
         let mut keys = Vec::new();
         for (tier, values) in [("zen", &cfg.zen_keys), ("go", &cfg.go_keys)] {
-            for key in values {
+            for (index, key) in values.iter().enumerate() {
                 keys.push(KeyStatus {
                     id: config::key_display_id(key),
                     tier: tier.to_string(),
-                    proxy: String::new(),
+                    index,
+                    proxy_index: -1,
+                    bound: false,
                     failures: 0,
-                    cooldown_seconds: 0,
+                    cooldown_until: None,
                 });
             }
         }
-        let proxies = cfg
-            .runtime_proxies()
-            .into_iter()
-            .map(|address| ProxyStatus {
-                address: config::redact_url(&address),
-                healthy: true,
-                anonymous: cfg.anonymous,
-                zen_keys: cfg.zen_keys.len(),
-                go_keys: cfg.go_keys.len(),
-            })
-            .collect();
+        let mut proxies = Vec::new();
+        for (index, transport) in gateway.transports.items.iter().enumerate() {
+            let mut zen_keys = 0usize;
+            let mut go_keys = 0usize;
+            if cfg
+                .zen_oauth
+                .as_ref()
+                .is_some_and(|connection| connection.proxy == transport.name)
+            {
+                zen_keys = 1;
+            }
+            if cfg
+                .go_oauth
+                .as_ref()
+                .is_some_and(|connection| connection.proxy == transport.name)
+            {
+                go_keys = 1;
+            }
+            proxies.push(ProxyStatus {
+                index,
+                address: config::redact_url(&transport.name),
+                healthy: transport.healthy(),
+                checking: false,
+                anonymous: cfg.anonymous && !transport.keys_only,
+                zen_keys,
+                go_keys,
+            });
+        }
+        if proxies.is_empty() {
+            proxies = cfg
+                .runtime_proxies()
+                .into_iter()
+                .enumerate()
+                .map(|(index, address)| ProxyStatus {
+                    index,
+                    address: config::redact_url(&address),
+                    healthy: true,
+                    checking: false,
+                    anonymous: cfg.anonymous,
+                    zen_keys: 0,
+                    go_keys: 0,
+                })
+                .collect();
+        }
+        let models = gateway.catalog.snapshot();
+        let metadata = gateway.catalog.metadata_snapshot();
+        let warp = gateway.warp.as_ref().map(|pool| {
+            let snapshot = pool.snapshot();
+            WarpStatus {
+                enabled: cfg.warp.enabled,
+                stack: snapshot.stack,
+                size: snapshot.size,
+                active: snapshot.active,
+                standby: snapshot.standby,
+                cooling: snapshot.cooling,
+                egress: snapshot.egress,
+            }
+        });
         ResourceSnapshot {
-            models: gateway.catalog.list(),
+            models,
             keys,
             proxies,
-            warp: {
-                let snapshot = gateway.warp.as_ref().map(|pool| pool.snapshot());
-                WarpStatus {
-                    enabled: cfg.warp.enabled,
-                    pool_size: cfg.warp.pool_size,
-                    stack: cfg.warp.stack.clone(),
-                    active: snapshot.as_ref().map(|value| value.active).unwrap_or(0),
-                    standby: snapshot.as_ref().map(|value| value.standby).unwrap_or(0),
-                    cooling: snapshot.as_ref().map(|value| value.cooling).unwrap_or(0),
-                    egress: snapshot.map(|value| value.egress).unwrap_or_default(),
-                }
-            },
+            anonymous: cfg.anonymous,
+            warp,
+            metadata,
         }
     }
 
@@ -1288,6 +1338,7 @@ async fn attempt(
     payload.insert("model".into(), Value::String(target.model.clone()));
     let title_request = title::is_title_generation_request(payload);
     let stream = crate::jsonutil::get_bool(payload, "stream");
+    let namespaces = client_tool_namespaces(&Value::Object(payload.clone()), external);
     let mut prepared = prepare_request(external, target.protocol, payload, &target.base_url)?;
     let mut renames = ToolRenames::new();
     for name in custom_tool_names(&Value::Object(payload.clone()), external) {
@@ -1306,6 +1357,9 @@ async fn attempt(
             renames = shaped;
         }
         forced_stream = !stream;
+    }
+    for (name, namespace) in &namespaces {
+        renames.declare_namespace(name, namespace);
     }
     let v1 = upstream::is_v1_upstream(&target.base_url);
     let body = if (gateway.catalog.is_free_model(model) || target.anonymous)

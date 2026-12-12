@@ -9,12 +9,13 @@ use bytes::Bytes;
 use futures_util::Stream;
 use futures_util::StreamExt;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 pub const MAX_PRELUDE_BYTES: usize = 1 << 20;
 
-pub type ByteStream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
+pub type ByteStream = Pin<Box<dyn Stream<Item = anyhow::Result<Bytes>> + Send>>;
 
 pub struct FirstEventStream {
     prefix: Option<Bytes>,
@@ -22,7 +23,7 @@ pub struct FirstEventStream {
 }
 
 impl Stream for FirstEventStream {
-    type Item = reqwest::Result<Bytes>;
+    type Item = anyhow::Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(prefix) = self.prefix.take() {
@@ -100,9 +101,8 @@ pub async fn read_first_event(
 ) -> anyhow::Result<FirstEventStream> {
     let mut buffer: Vec<u8> = Vec::new();
     loop {
-        if let Some(end) = find_event_end(&buffer) {
+        if find_event_end(&buffer).is_some() {
             let prefix = Bytes::copy_from_slice(&buffer[..buffer.len()]);
-            let _ = end;
             return Ok(FirstEventStream {
                 prefix: Some(prefix),
                 inner: std::mem::replace(stream, Box::pin(futures_util::stream::empty())),
@@ -123,7 +123,7 @@ pub async fn read_first_event(
             Some(Ok(chunk)) => {
                 buffer.extend_from_slice(&chunk);
             }
-            Some(Err(error)) => return Err(anyhow::Error::new(error)),
+            Some(Err(error)) => return Err(error),
             None => {
                 if buffer.is_empty() {
                     anyhow::bail!("upstream SSE stream ended before the first event");
@@ -138,4 +138,53 @@ pub async fn read_first_event(
 /// and by continuation responses whose body has already been collected.
 pub fn first_event_prefix(buffer: &[u8]) -> Option<usize> {
     find_event_end(buffer)
+}
+
+/// Ties a WARP lease to the response body. The lease stays checked out for the
+/// whole stream and is released as soon as the body ends or is dropped. A read
+/// error retires the exit that carried the broken stream.
+pub struct LeaseGuardStream {
+    inner: ByteStream,
+    pool: Option<Arc<crate::warp::Pool>>,
+    lease: Option<Arc<crate::warp::Lease>>,
+    failed: bool,
+}
+
+impl LeaseGuardStream {
+    pub fn new(
+        inner: ByteStream,
+        pool: Option<Arc<crate::warp::Pool>>,
+        lease: Option<Arc<crate::warp::Lease>>,
+    ) -> Self {
+        Self {
+            inner,
+            pool,
+            lease,
+            failed: false,
+        }
+    }
+}
+
+impl Stream for LeaseGuardStream {
+    type Item = anyhow::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(context) {
+            Poll::Ready(Some(Err(error))) => {
+                if !self.failed {
+                    self.failed = true;
+                    if let (Some(pool), Some(lease)) = (self.pool.as_ref(), self.lease.as_ref()) {
+                        pool.fail(lease, "stream read error");
+                    }
+                }
+                self.lease = None;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                self.lease = None;
+                Poll::Ready(None)
+            }
+            other => other,
+        }
+    }
 }

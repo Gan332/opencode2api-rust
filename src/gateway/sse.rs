@@ -1,7 +1,7 @@
 //! Incremental SSE transcoding for axum response bodies, with anonymous Chat
 //! stream continuation.
 
-use crate::gateway::first_event::{self, ByteStream};
+use crate::gateway::first_event::ByteStream;
 use crate::protocol::stream::{
     split_sse_frames, BridgeStreamEncoder, BridgeStreamEvent, BridgeStreamParser,
 };
@@ -15,7 +15,6 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub const MAX_PENDING: usize = 16 << 20;
@@ -25,18 +24,17 @@ pub struct StreamOptions {
     pub to: Protocol,
     pub model: String,
     pub renames: ToolRenames,
-    pub first_event_timeout: Duration,
     pub resumer: Option<Arc<dyn StreamResumer>>,
     pub max_resumes: usize,
 }
 
 pub fn transcode_response_stream(
-    upstream: reqwest::Response,
+    source: ByteStream,
     options: StreamOptions,
 ) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     let (sender, receiver) = mpsc::channel::<Result<Bytes, Infallible>>(32);
     tokio::spawn(async move {
-        run_stream(upstream, options, sender).await;
+        run_stream(source, options, sender).await;
     });
     futures_util::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|item| (item, receiver))
@@ -68,7 +66,7 @@ fn accumulate(acc: &mut ResumeAccumulator, event: &BridgeStreamEvent) {
 }
 
 async fn run_stream(
-    upstream: reqwest::Response,
+    mut source: ByteStream,
     options: StreamOptions,
     sender: mpsc::Sender<Result<Bytes, Infallible>>,
 ) {
@@ -77,24 +75,9 @@ async fn run_stream(
         to,
         model,
         renames,
-        first_event_timeout,
         resumer,
         max_resumes,
     } = options;
-    let mut source: ByteStream = Box::pin(upstream.bytes_stream());
-    if !first_event_timeout.is_zero() {
-        match first_event::read_first_event(&mut source, first_event_timeout).await {
-            Ok(stream) => source = Box::pin(stream),
-            Err(error) => {
-                send_error(
-                    &sender,
-                    &format!("upstream first SSE event timed out: {error}"),
-                )
-                .await;
-                return;
-            }
-        }
-    }
     let mut parser = BridgeStreamParser::new(from);
     let mut encoder = BridgeStreamEncoder::new(to, &model, &renames);
     let mut acc = ResumeAccumulator::default();
@@ -227,7 +210,7 @@ async fn run_stream(
                     overlap_pending = !overlap_tail.is_empty();
                     parser = BridgeStreamParser::new(from);
                     source = Box::pin(futures_util::stream::once(async move {
-                        Ok::<Bytes, reqwest::Error>(Bytes::from(segment))
+                        Ok::<Bytes, anyhow::Error>(Bytes::from(segment))
                     }));
                     continue 'segments;
                 }

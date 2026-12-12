@@ -229,6 +229,21 @@ pub fn random_project_id() -> String {
     hex::encode(buf)
 }
 
+pub fn project_id(project: &str) -> String {
+    if project == "global"
+        || (project.len() == 40
+            && project
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    {
+        return project.to_string();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"opencode-project\0");
+    hasher.update(project.as_bytes());
+    hex::encode(&hasher.finalize()[..20])
+}
+
 static MESSAGE_ID: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$").unwrap());
 

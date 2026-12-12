@@ -40,55 +40,43 @@ jobs:
         with:
           shared-key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - name: Install BoringSSL build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config perl
       - run: cargo clippy --all-targets -- -D warnings
 
   test:
-    name: Test / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    name: Test
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test-${{ matrix.os }}
+          shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install BoringSSL build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config perl
       - run: cargo test --all-targets
 
   build:
-    name: Build / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: build-${{ matrix.os }}
+          shared-key: build-linux-x86_64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install BoringSSL build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config perl
       - name: Build release binary
-        shell: bash
         run: cargo build --release
       - name: Verify single-file executable
-        shell: bash
-        run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            test -f target/release/opencode2api.exe
-          else
-            test -x target/release/opencode2api
-          fi
+        run: test -x target/release/opencode2api
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: opencode2api-${{ runner.os }}
-          path: |
-            target/release/opencode2api
-            target/release/opencode2api.exe
-          if-no-files-found: ignore
+          name: opencode2api-Linux
+          path: target/release/opencode2api
+          if-no-files-found: error

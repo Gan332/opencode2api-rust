@@ -206,6 +206,7 @@ struct IdleConn {
 pub struct Transport {
     options: TransportOptions,
     tls: Arc<ClientConfig>,
+    bun_tls: Option<Arc<boring::ssl::SslConnector>>,
     proxy_tls: Arc<ClientConfig>,
     direct: Arc<DirectDialer>,
     idle: Arc<parking_lot::Mutex<HashMap<String, Vec<IdleConn>>>>,
@@ -214,14 +215,16 @@ pub struct Transport {
 impl Transport {
     pub fn new(options: TransportOptions) -> Result<Self> {
         let proxy_tls = Arc::new(default_tls_config()?);
-        let tls = Arc::new(if options.bun {
-            bun::bun_tls_config()?
+        let tls = Arc::new(default_tls_config()?);
+        let bun_tls = if options.bun {
+            Some(Arc::new(bun::bun_ssl_connector()?))
         } else {
-            default_tls_config()?
-        });
+            None
+        };
         Ok(Self {
             options,
             tls,
+            bun_tls,
             proxy_tls,
             direct: Arc::new(DirectDialer::new(Duration::from_secs(30))),
             idle: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -314,6 +317,19 @@ impl Transport {
     }
 
     async fn tls_connect(&self, host: &str, stream: BoxStream) -> Result<BoxStream> {
+        if let Some(connector) = self.bun_tls.as_ref() {
+            let config = connector
+                .configure()
+                .map_err(|error| anyhow!("configure bun tls: {error}"))?;
+            let stream = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio_boring::connect(config, host, stream),
+            )
+            .await
+            .map_err(|_| anyhow!("tls handshake timeout"))?
+            .map_err(|error| anyhow!("tls handshake: {error}"))?;
+            return Ok(Box::new(stream));
+        }
         let name =
             ServerName::try_from(host.to_string()).map_err(|_| anyhow!("invalid tls name"))?;
         let connector = tokio_rustls::TlsConnector::from(self.tls.clone());

@@ -33,6 +33,12 @@ struct Session {
     expires_at: OffsetDateTime,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedSession {
+    csrf: String,
+    expires_at: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct LoginWindow {
     failures: usize,
@@ -51,6 +57,7 @@ pub struct Server {
     monitor: Arc<Metrics>,
     logs: Arc<LogBroker>,
     sessions: Mutex<HashMap<String, Session>>,
+    session_path: std::path::PathBuf,
     logins: Mutex<HashMap<String, LoginWindow>>,
     oauth: Mutex<HashMap<String, PendingOAuth>>,
     oauth_client: oauth::Client,
@@ -64,11 +71,34 @@ impl Server {
         monitor: Arc<Metrics>,
         logs: Arc<LogBroker>,
     ) -> Self {
+        let session_path = std::path::Path::new(manager.config_path())
+            .with_file_name("webui-sessions.json")
+            .to_path_buf();
+        let mut sessions = HashMap::new();
+        if let Ok(data) = std::fs::read(&session_path) {
+            if let Ok(items) = serde_json::from_slice::<HashMap<String, PersistedSession>>(&data) {
+                let now = OffsetDateTime::now_utc();
+                for (token, item) in items {
+                    if let Ok(expires_at) = OffsetDateTime::from_unix_timestamp(item.expires_at) {
+                        if expires_at > now {
+                            sessions.insert(
+                                token,
+                                Session {
+                                    csrf: item.csrf,
+                                    expires_at,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Self {
             manager,
             monitor,
             logs,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(sessions),
+            session_path,
             logins: Mutex::new(HashMap::new()),
             oauth: Mutex::new(HashMap::new()),
             oauth_client: oauth::Client::new(None),
@@ -126,9 +156,45 @@ impl Server {
         let session = sessions.get(&token)?.clone();
         if session.expires_at <= OffsetDateTime::now_utc() {
             sessions.remove(&token);
+            drop(sessions);
+            self.persist_sessions();
             return None;
         }
         Some((token, session))
+    }
+
+    fn persist_sessions(&self) {
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|_, session| session.expires_at > OffsetDateTime::now_utc());
+        let items: HashMap<String, PersistedSession> = sessions
+            .iter()
+            .map(|(token, session)| {
+                (
+                    token.clone(),
+                    PersistedSession {
+                        csrf: session.csrf.clone(),
+                        expires_at: session.expires_at.unix_timestamp(),
+                    },
+                )
+            })
+            .collect();
+        drop(sessions);
+        let Ok(data) = serde_json::to_vec(&items) else {
+            return;
+        };
+        if let Some(parent) = self.session_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temporary = self.session_path.with_extension("json.tmp");
+        if std::fs::write(&temporary, &data).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&temporary, &self.session_path);
     }
 
     fn require_session(&self, headers: &HeaderMap) -> Result<Session, Response> {
@@ -319,6 +385,7 @@ async fn login(State(server): State<Arc<Server>>, headers: HeaderMap, body: Byte
             expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(ttl_minutes * 60),
         },
     );
+    server.persist_sessions();
     let mut response = json_response(
         StatusCode::OK,
         &json!({"authenticated": true, "csrf_token": csrf}),
@@ -349,6 +416,7 @@ async fn logout(State(server): State<Arc<Server>>, headers: HeaderMap) -> Respon
     }
     if let Some(token) = cookie_value(&headers, SESSION_COOKIE) {
         server.sessions.lock().remove(&token);
+        server.persist_sessions();
     }
     let mut response = json_response(StatusCode::OK, &json!({"ok": true}), "");
     let cookie = cleared_session_cookie(request_is_secure(&headers));

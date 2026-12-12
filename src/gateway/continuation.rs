@@ -5,13 +5,15 @@
 //! splices it into the downstream stream without repeating text.
 
 use crate::gateway::upstream::{self, Target};
+use crate::identity::RequestIDs;
 use crate::jsonutil::JMap;
 use crate::protocol::stream_resume::StreamResumer;
+use crate::protocol::Protocol;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use axum::http::HeaderMap;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const MAX_CONTINUATION_PARTIAL_BYTES: usize = 512 << 10;
 
@@ -71,32 +73,29 @@ pub fn build_continuation_body(original: &[u8], partial: &str, reasoning: &str) 
 
 /// Builds continuation requests for one interrupted anonymous Chat stream.
 pub struct GatewayStreamResumer {
-    client: reqwest::Client,
+    gateway: Arc<super::Gateway>,
     target: Target,
-    headers: HeaderMap,
+    ids: RequestIDs,
+    catalog_model: String,
     base_body: Vec<u8>,
-    base_payload: JMap,
     continuation_timeout: Duration,
 }
 
 impl GatewayStreamResumer {
     pub fn new(
-        client: reqwest::Client,
+        gateway: Arc<super::Gateway>,
         target: Target,
-        headers: HeaderMap,
+        ids: RequestIDs,
+        catalog_model: String,
         base_body: Vec<u8>,
         continuation_timeout: Duration,
     ) -> Self {
-        let base_payload = serde_json::from_slice(&base_body)
-            .ok()
-            .and_then(|value: Value| value.as_object().cloned())
-            .unwrap_or_default();
         Self {
-            client,
+            gateway,
             target,
-            headers,
+            ids,
+            catalog_model,
             base_body,
-            base_payload,
             continuation_timeout,
         }
     }
@@ -105,30 +104,93 @@ impl GatewayStreamResumer {
 #[async_trait]
 impl StreamResumer for GatewayStreamResumer {
     async fn resume_segment(&self, partial: &str, reasoning: &str) -> Result<Option<Vec<u8>>> {
-        if self.target.protocol != crate::protocol::Protocol::Chat {
+        if self.target.protocol != Protocol::Chat {
             return Ok(None);
         }
         if self.continuation_timeout.is_zero() {
             return Ok(None);
         }
         let body = build_continuation_body(&self.base_body, partial, reasoning)?;
-        let request = upstream::build_request(
-            &self.client,
-            &self.target,
-            &body,
-            &self.headers,
-            &self.base_payload,
-        )?;
-        let response = match tokio::time::timeout(self.continuation_timeout, request.send()).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => return Err(anyhow::Error::new(error)),
-            Err(_) => return Ok(None),
+        let deadline = self.continuation_timeout;
+        let started = Instant::now();
+        let egress = match tokio::time::timeout(
+            deadline,
+            super::acquire_egress(&self.gateway, &self.target, &self.catalog_model),
+        )
+        .await
+        {
+            Ok(Ok(egress)) => egress,
+            Ok(Err(_)) | Err(_) => return Ok(None),
         };
-        if !response.status().is_success() {
+        let prepared = upstream::prepare(&self.target, &self.ids, &body)?;
+        let sent = match tokio::time::timeout(
+            deadline,
+            super::send_prepared(&self.gateway, &prepared, &egress),
+        )
+        .await
+        {
+            Ok(Ok(sent)) => sent,
+            Ok(Err(error)) => {
+                if let (Some(pool), Some(lease)) =
+                    (self.gateway.warp.as_ref(), egress.lease.as_ref())
+                {
+                    pool.fail(lease, "transport error");
+                }
+                if let Some(node) = egress.anonymous_node.as_ref() {
+                    self.gateway.anonymous.note_failure();
+                    self.gateway
+                        .anonymous
+                        .mark_failure(node, None, true, Duration::ZERO);
+                }
+                return Err(error);
+            }
+            Err(_) => {
+                if let (Some(pool), Some(lease)) =
+                    (self.gateway.warp.as_ref(), egress.lease.as_ref())
+                {
+                    pool.fail(lease, "continuation timeout");
+                }
+                if let Some(node) = egress.anonymous_node.as_ref() {
+                    self.gateway.anonymous.note_failure();
+                    self.gateway
+                        .anonymous
+                        .mark_failure(node, None, true, Duration::ZERO);
+                }
+                return Ok(None);
+            }
+        };
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             return Ok(None);
         }
-        let content_type = response
-            .headers()
+        if !sent.status.is_success() {
+            let body = tokio::time::timeout(remaining, super::collect_stream(sent.body, 1 << 20))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let retry_after = sent
+                .headers
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(crate::warp::registrar::parse_retry_after)
+                .unwrap_or_default();
+            if let (Some(pool), Some(lease)) = (self.gateway.warp.as_ref(), egress.lease.as_ref()) {
+                pool.report_with_retry_after(lease, sent.status.as_u16(), &body, retry_after);
+            }
+            if let Some(node) = egress.anonymous_node.as_ref() {
+                self.gateway.anonymous.note_failure();
+                self.gateway.anonymous.mark_failure(
+                    node,
+                    Some(sent.status.as_u16()),
+                    false,
+                    retry_after,
+                );
+            }
+            return Ok(None);
+        }
+        let content_type = sent
+            .headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
@@ -136,12 +198,31 @@ impl StreamResumer for GatewayStreamResumer {
         if !content_type.contains("text/event-stream") {
             return Ok(None);
         }
-        let collected =
-            match tokio::time::timeout(self.continuation_timeout, response.bytes()).await {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(error)) => return Err(anyhow::Error::new(error)),
-                Err(_) => return Ok(None),
-            };
+        let mut stream = super::guard_stream(sent.body, &egress, &self.gateway);
+        match crate::gateway::first_event::read_first_event(&mut stream, remaining).await {
+            Ok(preflight) => {
+                let guarded: crate::gateway::first_event::ByteStream = Box::pin(preflight);
+                stream = guarded;
+            }
+            Err(error) => {
+                if let (Some(pool), Some(lease)) =
+                    (self.gateway.warp.as_ref(), egress.lease.as_ref())
+                {
+                    pool.fail(lease, "first event timeout");
+                }
+                return Err(error);
+            }
+        }
+        let collected = match tokio::time::timeout(
+            remaining,
+            super::collect_stream(stream, super::MAX_RESPONSE_BODY),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Ok(None),
+        };
         if collected.is_empty() {
             return Ok(None);
         }

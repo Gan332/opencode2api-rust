@@ -630,8 +630,8 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
         bail!("logging.ring_size must be between 100 and 50000");
     }
     cfg.logging.file_path = cfg.logging.file_path.trim().to_string();
-    if !cfg.webui.password.is_empty() && cfg.webui.password.chars().count() < 10 {
-        bail!("webui.password must contain at least 10 characters");
+    if !cfg.webui.password.is_empty() && cfg.webui.password.chars().count() < 6 {
+        bail!("webui.password must contain at least 6 characters");
     }
     if cfg.webui.enabled {
         cfg.webui.listen = cfg.webui.listen.trim().to_string();

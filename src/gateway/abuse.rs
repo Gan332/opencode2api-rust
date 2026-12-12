@@ -54,12 +54,6 @@ pub fn should_retry(status: StatusCode, body: &[u8]) -> bool {
     if is_deterministic_client_response(status, body) {
         return false;
     }
-    if is_network_abuse_block(status, body) {
-        return false;
-    }
-    if is_usage_limit_reached(status, body) {
-        return false;
-    }
     matches!(
         status.as_u16(),
         401 | 403 | 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504
@@ -71,10 +65,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_limit_429_is_not_retried() {
+    fn usage_limit_429_is_retried() {
         let body = br#"{"error":{"message":"Free usage limit reached. Free models work in OpenCode; subscribe to OpenCode Go."}}"#;
         assert!(is_usage_limit_reached(StatusCode::TOO_MANY_REQUESTS, body));
-        assert!(!should_retry(StatusCode::TOO_MANY_REQUESTS, body));
+        assert!(should_retry(StatusCode::TOO_MANY_REQUESTS, body));
+    }
+
+    #[test]
+    fn abuse_block_403_is_retried() {
+        let body = br#"{"error":{"message":"Your account is blocked due to abusive traffic"}}"#;
+        assert!(is_network_abuse_block(StatusCode::FORBIDDEN, body));
+        assert!(should_retry(StatusCode::FORBIDDEN, body));
     }
 
     #[test]

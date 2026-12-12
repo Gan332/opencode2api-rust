@@ -8,7 +8,7 @@ use url::Url;
 
 pub const V1_BUN_VERSION: &str = "1.3.14";
 
-pub const BUN_COMMON_HEADERS: [&str; 28] = [
+pub const BUN_COMMON_HEADERS: [&str; 27] = [
     "Accept",
     "Accept-Charset",
     "Accept-Encoding",
@@ -36,7 +36,6 @@ pub const BUN_COMMON_HEADERS: [&str; 28] = [
     "TE",
     "Upgrade-Insecure-Requests",
     "User-Agent",
-    "X-Requested-With",
 ];
 
 /// Renders the request line and headers the way Bun's fetch writes them.
@@ -213,4 +212,39 @@ fn kx_rank(name: rustls::NamedGroup) -> u8 {
         "secp384r1" => 3,
         _ => 200,
     }
+}
+
+/// Builds the BoringSSL client context that reproduces Bun's ClientHello:
+/// TLS 1.2/1.3 only, no GREASE, no extension permutation, Bun's cipher and
+/// signature order, its four curves, HTTP/1.1 as the only ALPN protocol and
+/// the status/SCT extensions Bun always sends.
+pub fn bun_ssl_connector() -> Result<boring::ssl::SslConnector> {
+    let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls_client())?;
+    builder.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_2))?;
+    builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_3))?;
+    builder.set_grease_enabled(false);
+    builder.set_permute_extensions(false);
+    builder.enable_signed_cert_timestamps();
+    builder.enable_ocsp_stapling();
+    builder.set_alpn_protos(b"\x08http/1.1")?;
+    builder.set_cipher_list(
+        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+         ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
+         ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:\
+         ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:\
+         ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:\
+         AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
+    )?;
+    builder.set_sigalgs_list(
+        "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:\
+         ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:\
+         rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1",
+    )?;
+    if let Err(error) = builder.set_curves_list("X25519MLKEM768:X25519:P-256:P-384") {
+        tracing::warn!(
+            "BoringSSL does not expose the X25519MLKEM768 group ({error}); using X25519:P-256:P-384"
+        );
+        builder.set_curves_list("X25519:P-256:P-384")?;
+    }
+    Ok(builder.build())
 }

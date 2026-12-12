@@ -1,6 +1,7 @@
 //! Free-model availability probes.
 
 use super::*;
+use crate::identity;
 use crate::models::EffortProbe;
 use anyhow::anyhow;
 
@@ -72,6 +73,7 @@ pub async fn probe_free_model(gateway: &Gateway, model: &str) -> ProbeResult {
     }
     let mut result = ProbeResult::default();
     let mut inconclusive = String::new();
+    let ids = probe_request_ids();
     for lane in lanes {
         if !cfg.models.active_probes {
             return ProbeResult {
@@ -87,12 +89,13 @@ pub async fn probe_free_model(gateway: &Gateway, model: &str) -> ProbeResult {
             protocol,
             lane.anonymous,
             "",
+            &ids,
         )
         .await;
         outcome.channel = lane.name.to_string();
         if outcome.success {
             if cfg.forced_effort(model) == "auto" && protocol != Protocol::SystemOne {
-                outcome.effort = probe_effort_ceiling(gateway, model, protocol, &lane).await;
+                outcome.effort = probe_effort_ceiling(gateway, model, protocol, &lane, &ids).await;
             }
             return outcome;
         }
@@ -112,6 +115,7 @@ async fn probe_effort_ceiling(
     model: &str,
     protocol: Protocol,
     lane: &Lane,
+    ids: &identity::RequestIDs,
 ) -> EffortProbe {
     let metadata = gateway.catalog.metadata_for_tier(model, Tier::Zen);
     if !metadata.reasoning {
@@ -130,6 +134,7 @@ async fn probe_effort_ceiling(
             protocol,
             lane.anonymous,
             effort,
+            ids,
         )
         .await;
         if outcome.success {
@@ -147,6 +152,14 @@ async fn probe_effort_ceiling(
         effort: "none".into(),
         protocol: protocol.as_str().into(),
         reset: false,
+    }
+}
+
+fn probe_request_ids() -> identity::RequestIDs {
+    identity::RequestIDs {
+        session: identity::canonical_session_id(&identity::random_id("availability", 16)),
+        project: identity::random_project_id(),
+        ..Default::default()
     }
 }
 
@@ -179,6 +192,7 @@ fn probe_payload(model: &str, protocol: Protocol, effort: &str, base_url: &str) 
     Ok(serde_json::to_vec(&converted)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn probe_attempt(
     gateway: &Gateway,
     base_url: &str,
@@ -187,6 +201,7 @@ async fn probe_attempt(
     protocol: Protocol,
     anonymous: bool,
     effort: &str,
+    ids: &identity::RequestIDs,
 ) -> ProbeResult {
     let body = match probe_payload(model, protocol, effort, base_url) {
         Ok(body) => body,
@@ -212,38 +227,108 @@ async fn probe_attempt(
         },
         oauth_model_id: String::new(),
     };
-    let empty = JMap::new();
-    let request =
-        match upstream::build_request(&gateway.client, &target, &body, &HeaderMap::new(), &empty) {
-            Ok(request) => request.timeout(Duration::from_secs(60)),
+    let mut payload: JMap = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(_) => {
+            return ProbeResult {
+                reason: "request_creation_error".into(),
+                ..Default::default()
+            }
+        }
+    };
+    let v1 = upstream::is_v1_upstream(base_url);
+    let _ = shape_free_tier_body(
+        &mut payload,
+        protocol,
+        v1,
+        false,
+        gateway.cfg.upstream.prompt_environment.as_ref(),
+    );
+    let body = if protocol == Protocol::Chat && !v1 {
+        match encode_anonymous_body(&payload, protocol, v1) {
+            Ok(body) => body,
             Err(_) => {
                 return ProbeResult {
                     reason: "request_creation_error".into(),
                     ..Default::default()
                 }
             }
-        };
-    let response = match tokio::time::timeout(Duration::from_secs(65), request.send()).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(_)) => {
-            return ProbeResult {
-                attempted: true,
-                reason: "transport_error".into(),
-                ..Default::default()
+        }
+    } else {
+        match serde_json::to_vec(&payload) {
+            Ok(body) => body,
+            Err(_) => {
+                return ProbeResult {
+                    reason: "request_creation_error".into(),
+                    ..Default::default()
+                }
             }
         }
+    };
+    let mut attempt_ids = ids.clone();
+    attempt_ids.request = identity::random_id("req", 16);
+    let prepared = match upstream::prepare(&target, &attempt_ids, &body) {
+        Ok(prepared) => prepared,
         Err(_) => {
             return ProbeResult {
-                attempted: true,
-                reason: "probe_timeout".into(),
+                reason: "request_creation_error".into(),
                 ..Default::default()
             }
         }
     };
-    let status =
-        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let egress = match acquire_egress(gateway, &target, model).await {
+        Ok(egress) => egress,
+        Err(_) => {
+            return ProbeResult {
+                reason: if anonymous {
+                    "warp_unavailable".into()
+                } else {
+                    "transport_error".into()
+                },
+                ..Default::default()
+            }
+        }
+    };
+    let sent = match tokio::time::timeout(
+        Duration::from_secs(60),
+        send_prepared(gateway, &prepared, &egress),
+    )
+    .await
+    {
+        Ok(Ok(sent)) => sent,
+        Ok(Err(_)) => {
+            if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), egress.lease.as_ref()) {
+                pool.fail(lease, "probe transport error");
+            }
+            return ProbeResult {
+                attempted: true,
+                reason: "transport_error".into(),
+                ..Default::default()
+            };
+        }
+        Err(_) => {
+            if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), egress.lease.as_ref()) {
+                pool.fail(lease, "probe timeout");
+            }
+            return ProbeResult {
+                attempted: true,
+                reason: "probe_timeout".into(),
+                ..Default::default()
+            };
+        }
+    };
+    let status = sent.status;
     if !status.is_success() {
-        let body = response.bytes().await.unwrap_or_default().to_vec();
+        let body =
+            tokio::time::timeout(Duration::from_secs(65), collect_stream(sent.body, 1 << 20))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+                .to_vec();
+        if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), egress.lease.as_ref()) {
+            pool.report(lease, status.as_u16(), &body);
+        }
         let text = String::from_utf8_lossy(&body);
         if abuse::is_network_abuse_block(status, &body) {
             return ProbeResult {
@@ -263,22 +348,25 @@ async fn probe_attempt(
         }
         return result;
     }
-    let content_type = response
-        .headers()
+    let content_type = sent
+        .headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return ProbeResult {
-                attempted: true,
-                reason: "invalid_or_incomplete_response".into(),
-                ..Default::default()
+    let bytes =
+        match tokio::time::timeout(Duration::from_secs(65), collect_stream(sent.body, 1 << 20))
+            .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            _ => {
+                return ProbeResult {
+                    attempted: true,
+                    reason: "invalid_or_incomplete_response".into(),
+                    ..Default::default()
+                }
             }
-        }
-    };
+        };
     let mut outcome = ProbeResult {
         attempted: true,
         ..Default::default()

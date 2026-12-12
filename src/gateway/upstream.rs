@@ -5,7 +5,7 @@ use crate::httpx;
 use crate::identity;
 use crate::protocol::Protocol;
 use anyhow::{anyhow, Result};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
@@ -150,70 +150,113 @@ pub fn build_request(
     headers: &HeaderMap,
     payload: &crate::jsonutil::JMap,
 ) -> Result<reqwest::RequestBuilder> {
-    let base = target.base_url.trim_end_matches('/');
-    let mut endpoint = format!("{base}{}", endpoint_path(base, target.protocol));
-    if target.protocol == Protocol::Anthropic && !is_v1_upstream(base) {
-        let mut parsed = Url::parse(&endpoint)?;
-        parsed.query_pairs_mut().append_pair("beta", "true");
-        endpoint = parsed.to_string();
-    }
-    let body_value: serde_json::Value = serde_json::from_slice(body)?;
     let ids = identity::derive_request_ids(headers, payload, "gateway");
-    let mut request = client
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .body(body.to_vec());
-    request = if is_v1_upstream(base) {
-        v1_headers(request, target.protocol, &ids)
-    } else {
-        v2_headers(request, target.protocol, &ids)
-    };
-    if target.protocol == Protocol::Anthropic {
-        request = request
-            .header("x-api-key", &target.key)
-            .header("anthropic-version", "2023-06-01");
-        if !is_v1_upstream(base) {
-            request = request.header("anthropic-beta", "interleaved-thinking-2025-05-14");
-        }
-    } else {
-        request = request.header("Authorization", format!("Bearer {}", target.key));
-    }
-    let _ = body_value;
-    Ok(request)
+    let prepared = prepare(target, &ids, body)?;
+    Ok(client
+        .post(prepared.url)
+        .headers(prepared.headers)
+        .body(prepared.body))
 }
 
-fn v1_headers(
-    request: reqwest::RequestBuilder,
-    protocol: Protocol,
+#[derive(Clone, Debug)]
+pub struct PreparedHttpRequest {
+    pub url: Url,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+pub fn request_url(target: &Target) -> Result<Url> {
+    let base = target.base_url.trim_end_matches('/');
+    let mut url = Url::parse(&format!("{base}{}", endpoint_path(base, target.protocol)))?;
+    if target.protocol == Protocol::Anthropic && !is_v1_upstream(base) {
+        url.query_pairs_mut().append_pair("beta", "true");
+    }
+    Ok(url)
+}
+
+pub fn request_headers(target: &Target, ids: &identity::RequestIDs, _body: &[u8]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    set_header(&mut headers, "Content-Type", "application/json");
+    if is_v1_upstream(&target.base_url) {
+        v1_headers(&mut headers, target.protocol, ids);
+    } else {
+        v2_headers(&mut headers, target.protocol, ids);
+    }
+    if target.protocol == Protocol::Anthropic {
+        set_header(&mut headers, "x-api-key", &target.key);
+        set_header(&mut headers, "anthropic-version", "2023-06-01");
+        if !is_v1_upstream(&target.base_url) {
+            set_header(
+                &mut headers,
+                "anthropic-beta",
+                "interleaved-thinking-2025-05-14",
+            );
+        }
+    } else {
+        set_header(
+            &mut headers,
+            "Authorization",
+            &format!("Bearer {}", target.key),
+        );
+    }
+    headers
+}
+
+pub fn prepare(
+    target: &Target,
     ids: &identity::RequestIDs,
-) -> reqwest::RequestBuilder {
+    body: &[u8],
+) -> Result<PreparedHttpRequest> {
+    Ok(PreparedHttpRequest {
+        url: request_url(target)?,
+        headers: request_headers(target, ids, body),
+        body: body.to_vec(),
+    })
+}
+
+fn set_header(headers: &mut HeaderMap, name: &str, value: &str) {
+    if let (Ok(name), Ok(value)) = (
+        HeaderName::from_bytes(name.as_bytes()),
+        HeaderValue::from_str(value),
+    ) {
+        headers.insert(name, value);
+    }
+}
+
+fn v1_headers(headers: &mut HeaderMap, protocol: Protocol, ids: &identity::RequestIDs) {
     let provider_utils = match protocol {
         Protocol::Responses => httpx::V1_RESPONSES_SDK,
         Protocol::Anthropic => httpx::V1_ANTHROPIC_SDK,
         _ => httpx::V1_CHAT_SDK,
     };
-    let mut request = request
-        .header("Accept", "*/*")
-        .header("User-Agent", httpx::v1_model_user_agent(provider_utils))
-        .header("x-opencode-client", "cli")
-        .header("x-opencode-session", &ids.session)
-        .header("x-opencode-session-id", &ids.session)
-        .header("x-opencode-request", &ids.message)
-        .header("x-opencode-project", &ids.project);
+    set_header(headers, "Accept", "*/*");
+    set_header(
+        headers,
+        "User-Agent",
+        &httpx::v1_model_user_agent(provider_utils),
+    );
+    set_header(headers, "x-opencode-client", "cli");
+    set_header(headers, "x-opencode-session", &ids.session);
+    set_header(headers, "x-opencode-session-id", &ids.session);
+    let message = if ids.message.is_empty() {
+        identity::ascending_id("msg", time::OffsetDateTime::now_utc())
+    } else {
+        ids.message.clone()
+    };
+    set_header(headers, "x-opencode-request", &message);
+    set_header(
+        headers,
+        "x-opencode-project",
+        &identity::project_id(&ids.project),
+    );
     if !ids.parent_session.is_empty() {
         let parent = identity::canonical_session_id(&ids.parent_session);
-        request = request
-            .header("x-opencode-parent-session-id", &parent)
-            .header("x-parent-session-id", &parent);
+        set_header(headers, "x-opencode-parent-session-id", &parent);
+        set_header(headers, "x-parent-session-id", &parent);
     }
-    request
 }
 
-fn v2_headers(
-    request: reqwest::RequestBuilder,
-    protocol: Protocol,
-    ids: &identity::RequestIDs,
-) -> reqwest::RequestBuilder {
+fn v2_headers(headers: &mut HeaderMap, protocol: Protocol, ids: &identity::RequestIDs) {
     let mut root = ids.session.clone();
     if !ids.parent_session.is_empty() {
         root = identity::canonical_session_id(&ids.parent_session);
@@ -223,23 +266,24 @@ fn v2_headers(
     } else {
         ids.child_session.clone()
     };
-    let mut request = request
-        .header("x-opencode-client", "cli")
-        .header("x-session-affinity", &root)
-        .header("X-Session-Id", &root)
-        .header("x-opencode-session", &root)
-        .header("x-opencode-session-id", &child)
-        .header("User-Agent", httpx::v2_user_agent())
-        .header("x-opencode-project", &ids.project);
+    set_header(headers, "x-opencode-client", "cli");
+    set_header(headers, "x-session-affinity", &root);
+    set_header(headers, "X-Session-Id", &root);
+    set_header(headers, "x-opencode-session", &root);
+    set_header(headers, "x-opencode-session-id", &child);
+    set_header(headers, "User-Agent", &httpx::v2_user_agent());
+    set_header(
+        headers,
+        "x-opencode-project",
+        &identity::project_id(&ids.project),
+    );
     if !ids.parent_session.is_empty() {
-        request = request
-            .header("x-opencode-parent-session-id", &root)
-            .header("x-parent-session-id", &root);
+        set_header(headers, "x-opencode-parent-session-id", &root);
+        set_header(headers, "x-parent-session-id", &root);
     }
     if protocol == Protocol::Anthropic {
-        request = request.header("anthropic-beta", "interleaved-thinking-2025-05-14");
+        set_header(headers, "anthropic-beta", "interleaved-thinking-2025-05-14");
     }
-    request
 }
 
 pub fn build_models_request(

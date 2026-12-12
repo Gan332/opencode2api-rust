@@ -18,6 +18,8 @@ pub mod toolshape;
 pub mod upstream;
 
 use crate::config::{self, Config, Tier};
+use crate::gateway::first_event::ByteStream;
+use crate::identity::RequestIDs;
 use crate::jsonutil::JMap;
 use crate::models::{AvailabilityRegistry, ModelCatalog, PricingRegistry, RouteDiagnostic};
 use crate::protocol::model::rename_response_model;
@@ -30,10 +32,11 @@ use crate::telemetry::{Metrics, RequestMeta, UpstreamAttempt};
 use anyhow::{anyhow, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
+use futures_util::StreamExt;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -110,6 +113,7 @@ pub struct Gateway {
     pub rotation: Arc<Manager>,
     pub monitor: Arc<Metrics>,
     pub client: reqwest::Client,
+    pub bun_direct: Arc<crate::httpx::Transport>,
     pub proxy_clients: parking_lot::Mutex<HashMap<String, reqwest::Client>>,
     pub warp: Option<Arc<crate::warp::Pool>>,
     pub transports: Arc<pool::ProxyTransports>,
@@ -298,12 +302,14 @@ impl RuntimeController {
             .pool_max_idle_per_host(cfg.performance.max_idle_conns_per_host.max(1) as usize)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let bun_direct = Arc::new(pool::build_bun_transport(cfg, None)?);
         Ok(Gateway {
             cfg: cfg.clone(),
             catalog: Arc::new(catalog),
             rotation,
             monitor,
             client,
+            bun_direct,
             proxy_clients: parking_lot::Mutex::new(HashMap::new()),
             warp,
             transports,
@@ -327,6 +333,10 @@ impl RuntimeController {
 
     pub fn config(&self) -> Config {
         self.cfg.read().clone()
+    }
+
+    pub fn config_path(&self) -> &str {
+        &self.path
     }
 
     pub fn rotation(&self) -> Arc<Manager> {
@@ -862,8 +872,8 @@ async fn handle_inference(
         rotation_token = Some(token);
     }
     let started = Instant::now();
-    let mut request_ids =
-        crate::identity::derive_request_ids(&headers, &payload, "gateway").request;
+    let mut request_ids = crate::identity::derive_request_ids(&headers, &payload, "gateway");
+    let response_request_id = request_ids.request.clone();
     let result = attempt_with_retries(
         &gateway,
         &headers,
@@ -888,7 +898,7 @@ async fn handle_inference(
         }
     }
     gateway.rotation.record(Attempt {
-        request: request_ids.clone(),
+        request: request_ids.request.clone(),
         alias: alias.clone(),
         model: model.clone(),
         number: 1,
@@ -901,7 +911,7 @@ async fn handle_inference(
     });
     let duration = started.elapsed();
     let mut meta = RequestMeta {
-        request: request_ids.clone(),
+        request: response_request_id.clone(),
         model: model.clone(),
         model_alias: alias.clone(),
         server_key_id: caller,
@@ -931,7 +941,7 @@ async fn handle_inference(
                 .record(endpoint, status.as_u16(), duration, &meta);
             gateway.monitor.record_attempt(UpstreamAttempt {
                 time: OffsetDateTime::now_utc(),
-                request_id: request_ids,
+                request_id: request_ids.request.clone(),
                 model,
                 tier: target.tier.as_str().to_string(),
                 attempt: 1,
@@ -956,48 +966,260 @@ async fn handle_inference(
                 StatusCode::BAD_GATEWAY,
                 &format!("all upstream attempts failed: {error}"),
                 "upstream_error",
-                &request_ids,
+                &response_request_id,
             )
         }
     }
 }
 
+struct Egress {
+    lease: Option<Arc<crate::warp::Lease>>,
+    anonymous_node: Option<Arc<pool::AnonymousNode>>,
+    proxy: Option<url::Url>,
+    bun: bool,
+    #[allow(dead_code)]
+    label: String,
+}
+
+struct SentResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: ByteStream,
+}
+
+fn uses_bun_transport(catalog: &ModelCatalog, model: &str, target: &upstream::Target) -> bool {
+    let lane = target.base_url.trim_end_matches('/').to_ascii_lowercase();
+    catalog.is_free_model(model)
+        && (upstream::is_v1_upstream(&target.base_url) || lane.ends_with("/inference"))
+}
+
+async fn acquire_egress(
+    gateway: &Gateway,
+    target: &upstream::Target,
+    model: &str,
+) -> Result<Egress> {
+    let cfg = &gateway.cfg;
+    let bun = uses_bun_transport(&gateway.catalog, model, target);
+    let warp_eligible = gateway.warp.is_some()
+        && gateway.catalog.is_free_model(model)
+        && (target.anonymous || target.tier == Tier::Zen);
+    if warp_eligible {
+        match tokio::time::timeout(
+            WARP_ACQUIRE_TIMEOUT,
+            gateway.warp.as_ref().unwrap().acquire(),
+        )
+        .await
+        {
+            Ok(Ok(lease)) => {
+                let lease = Arc::new(lease);
+                let label = format!("warp:{}", lease.egress_key());
+                let proxy = url::Url::parse(&lease.socks_url()).ok();
+                return Ok(Egress {
+                    lease: Some(lease),
+                    anonymous_node: None,
+                    proxy,
+                    bun,
+                    label,
+                });
+            }
+            Ok(Err(error)) => {
+                if !(target.anonymous && cfg.warp.proxy_fallback) {
+                    return Err(error.context("acquire OpenCode WARP egress"));
+                }
+            }
+            Err(_) => {
+                if !(target.anonymous && cfg.warp.proxy_fallback) {
+                    return Err(anyhow!("timed out acquiring an OpenCode WARP egress"));
+                }
+            }
+        }
+    }
+    if target.anonymous {
+        if !gateway.anonymous.allow_attempt() {
+            return Err(anyhow!(
+                "The anonymous free tier is paused after repeated upstream failures."
+            ));
+        }
+        let mut cursor = gateway.anonymous.cursor_for(model);
+        if let Some(node) = cursor.next() {
+            let label = node.name().to_string();
+            let proxy = if label.is_empty() {
+                None
+            } else {
+                url::Url::parse(&label).ok()
+            };
+            return Ok(Egress {
+                lease: None,
+                anonymous_node: Some(node),
+                proxy,
+                bun,
+                label,
+            });
+        }
+    }
+    Ok(Egress {
+        lease: None,
+        anonymous_node: None,
+        proxy: None,
+        bun,
+        label: "direct".to_string(),
+    })
+}
+
+async fn send_prepared(
+    gateway: &Gateway,
+    prepared: &upstream::PreparedHttpRequest,
+    egress: &Egress,
+) -> Result<SentResponse> {
+    if egress.bun {
+        let request = crate::httpx::Request {
+            method: Method::POST,
+            url: prepared.url.clone(),
+            headers: prepared.headers.clone(),
+            body: Some(Bytes::copy_from_slice(&prepared.body)),
+        };
+        let response = if let Some(node) = egress.anonymous_node.as_ref() {
+            let transport = node
+                .bun_transport()
+                .ok_or_else(|| anyhow!("the anonymous exit has no Bun transport"))?;
+            transport.execute(request).await?
+        } else if let Some(proxy) = egress.proxy.as_ref() {
+            pool::build_bun_transport(&gateway.cfg, Some(proxy.clone()))?
+                .execute(request)
+                .await?
+        } else {
+            gateway.bun_direct.execute(request).await?
+        };
+        return Ok(SentResponse {
+            status: response.status,
+            headers: response.headers,
+            body: Box::pin(response.body),
+        });
+    }
+    let client = match egress.anonymous_node.as_ref() {
+        Some(node) => node.client(),
+        None => match egress.proxy.as_ref() {
+            Some(proxy) => gateway.proxy_client(proxy.as_str())?,
+            None => gateway.client.clone(),
+        },
+    };
+    let response = client
+        .post(prepared.url.clone())
+        .headers(prepared.headers.clone())
+        .body(prepared.body.clone())
+        .send()
+        .await?;
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let headers = response.headers().clone();
+    let body: ByteStream = Box::pin(
+        response
+            .bytes_stream()
+            .map(|item| item.map_err(anyhow::Error::from)),
+    );
+    Ok(SentResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn collect_stream(mut stream: ByteStream, limit: usize) -> Result<Bytes> {
+    let mut output = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if output.len().saturating_add(chunk.len()) > limit {
+            return Err(anyhow!("upstream response exceeds {} bytes", limit));
+        }
+        output.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(output))
+}
+
+fn guard_stream(source: ByteStream, egress: &Egress, gateway: &Gateway) -> ByteStream {
+    if egress.lease.is_none() {
+        return source;
+    }
+    Box::pin(first_event::LeaseGuardStream::new(
+        source,
+        gateway.warp.clone(),
+        egress.lease.clone(),
+    ))
+}
+
+fn encode_anonymous_body(payload: &JMap, protocol: Protocol, v1: bool) -> Result<Vec<u8>> {
+    if v1 || protocol != Protocol::Chat {
+        return Ok(serde_json::to_vec(payload)?);
+    }
+    const ORDER: [&str; 6] = [
+        "model",
+        "messages",
+        "tools",
+        "stream",
+        "stream_options",
+        "max_completion_tokens",
+    ];
+    let mut output = String::from("{");
+    let mut written = HashSet::new();
+    let mut first = true;
+    let mut write = |key: &str, value: &Value, output: &mut String| -> Result<()> {
+        if !first {
+            output.push(',');
+        }
+        first = false;
+        output.push_str(&serde_json::to_string(key)?);
+        output.push(':');
+        output.push_str(&serde_json::to_string(value)?);
+        Ok(())
+    };
+    for key in ORDER {
+        if let Some(value) = payload.get(key) {
+            write(key, value, &mut output)?;
+            written.insert(key);
+        }
+    }
+    let mut rest: Vec<&String> = payload
+        .keys()
+        .filter(|key| !written.contains(key.as_str()))
+        .collect();
+    rest.sort();
+    for key in rest {
+        write(key, &payload[key], &mut output)?;
+    }
+    output.push('}');
+    Ok(output.into_bytes())
+}
+
 #[allow(clippy::ptr_arg)]
 async fn attempt_with_retries(
-    gateway: &Gateway,
+    gateway: &Arc<Gateway>,
     headers: &HeaderMap,
     payload: &mut JMap,
     external: Protocol,
     model: &str,
     alias: &mut String,
-    request_id: &mut String,
+    ids: &mut RequestIDs,
 ) -> Result<AttemptResult> {
     let limit = gateway.cfg.retry.max_attempts.max(1);
     let mut last_result: Option<AttemptResult> = None;
     let mut last_error: Option<anyhow::Error> = None;
     let mut tried_egresses = HashSet::new();
     for number in 1..=limit {
-        match attempt(
-            gateway, headers, payload, external, model, alias, request_id,
-        )
-        .await
-        {
+        match attempt(gateway, headers, payload, external, model, alias, ids).await {
             Ok(result) => {
                 let retryable = result.retryable;
-                if let Some(lease) = result.lease.as_ref() {
-                    let key = lease.egress_key();
+                if let Some(key) = result.egress_key.as_ref() {
                     if !key.is_empty() {
-                        tried_egresses.insert(key);
+                        tried_egresses.insert(key.clone());
                     }
                 }
                 let exhausted = retryable
-                    && result.lease.is_some()
+                    && result.egress_key.is_some()
                     && matches!(result.status.as_u16(), 403 | 429)
                     && gateway
                         .warp
                         .as_ref()
-                        .map(|pool| !pool.has_untried_active(&tried_egresses))
-                        .unwrap_or(false);
+                        .is_some_and(|pool| !pool.has_untried_active(&tried_egresses));
                 if exhausted {
                     tracing::warn!(
                         "all active WARP exits returned HTTP {}; stopping retries",
@@ -1035,19 +1257,18 @@ struct AttemptResult {
     reported: bool,
     outcome: String,
     retryable: bool,
-    #[allow(dead_code)]
-    lease: Option<crate::warp::Lease>,
+    egress_key: Option<String>,
 }
 
 #[allow(clippy::ptr_arg)]
 async fn attempt(
-    gateway: &Gateway,
+    gateway: &Arc<Gateway>,
     headers: &HeaderMap,
     payload: &mut JMap,
     external: Protocol,
     model: &str,
     alias: &mut String,
-    request_id: &mut String,
+    ids: &mut RequestIDs,
 ) -> Result<AttemptResult> {
     let cfg = &gateway.cfg;
     let mut target = resolve_target(gateway, model, external)?;
@@ -1089,95 +1310,60 @@ async fn attempt(
         }
         forced_stream = !stream;
     }
-    let body = serde_json::to_vec(&prepared)?;
-    let warp_eligible =
-        gateway.warp.is_some() && (target.anonymous || gateway.catalog.is_free_model(model));
-    let lease = if warp_eligible {
-        match tokio::time::timeout(
-            WARP_ACQUIRE_TIMEOUT,
-            gateway.warp.as_ref().unwrap().acquire(),
-        )
-        .await
-        {
-            Ok(Ok(lease)) => Some(lease),
-            Ok(Err(error)) => {
-                if cfg.warp.proxy_fallback {
-                    None
-                } else {
-                    return Err(error.context("acquire OpenCode WARP egress"));
-                }
-            }
-            Err(_) => {
-                if cfg.warp.proxy_fallback {
-                    None
-                } else {
-                    return Err(anyhow!("timed out acquiring an OpenCode WARP egress"));
-                }
-            }
-        }
+    let v1 = upstream::is_v1_upstream(&target.base_url);
+    let body = if (gateway.catalog.is_free_model(model) || target.anonymous)
+        && target.protocol == Protocol::Chat
+        && !v1
+    {
+        encode_anonymous_body(&prepared, target.protocol, v1)?
     } else {
-        None
+        serde_json::to_vec(&prepared)?
     };
-    let mut anonymous_node = None;
-    let client = match lease.as_ref() {
-        Some(lease) => gateway.proxy_client(&lease.socks_url())?,
-        None if target.anonymous => {
-            if !gateway.anonymous.allow_attempt() {
-                return Err(anyhow!(
-                    "The anonymous free tier is paused after repeated upstream failures."
-                ));
-            }
-            let mut cursor = gateway.anonymous.cursor_for(model);
-            let node = cursor.next();
-            anonymous_node = node.clone();
-            match node {
-                Some(node) => node.client(),
-                None => gateway.client.clone(),
-            }
-        }
-        None => gateway.client.clone(),
-    };
-    let request = upstream::build_request(&client, &target, &body, headers, payload)?;
-    let upstream = match request.send().await {
-        Ok(upstream) => upstream,
+    let egress = acquire_egress(gateway, &target, model).await?;
+    let prepared = upstream::prepare(&target, ids, &body)?;
+    let sent = match send_prepared(gateway, &prepared, &egress).await {
+        Ok(sent) => sent,
         Err(error) => {
-            if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), lease.as_ref()) {
+            if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), egress.lease.as_ref()) {
                 pool.fail(lease, "transport error");
             }
-            if let Some(node) = anonymous_node.as_ref() {
+            if let Some(node) = egress.anonymous_node.as_ref() {
                 gateway.anonymous.note_failure();
                 gateway
                     .anonymous
                     .mark_failure(node, None, true, Duration::ZERO);
             }
-            return Err(error.into());
+            return Err(error);
         }
     };
-    let status =
-        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let upstream_headers = upstream.headers().clone();
+    let SentResponse {
+        status,
+        headers: upstream_headers,
+        body: raw_body,
+    } = sent;
+    let egress_key = egress.lease.as_ref().map(|lease| lease.egress_key());
+    let mut upstream_body = guard_stream(raw_body, &egress, gateway);
     if !status.is_success() {
-        let body = upstream.bytes().await.unwrap_or_default().to_vec();
-        let usage_limit = abuse::is_usage_limit_reached(status, &body);
-        if !usage_limit {
-            let retry_after = upstream_headers
-                .get(header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .map(crate::warp::registrar::parse_retry_after)
-                .unwrap_or_default();
-            if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), lease.as_ref()) {
-                pool.report_with_retry_after(lease, status.as_u16(), &body, retry_after);
-            }
-            if let Some(node) = anonymous_node.as_ref() {
-                let code = status.as_u16();
-                if code == 401 || code == 403 || code == 429 || code >= 500 {
-                    gateway.anonymous.note_failure();
-                    gateway
-                        .anonymous
-                        .mark_failure(node, Some(code), false, retry_after);
-                } else {
-                    gateway.anonymous.note_neutral();
-                }
+        let body = collect_stream(upstream_body, MAX_RESPONSE_BODY)
+            .await
+            .unwrap_or_default();
+        let retry_after = upstream_headers
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(crate::warp::registrar::parse_retry_after)
+            .unwrap_or_default();
+        if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), egress.lease.as_ref()) {
+            pool.report_with_retry_after(lease, status.as_u16(), &body, retry_after);
+        }
+        if let Some(node) = egress.anonymous_node.as_ref() {
+            let code = status.as_u16();
+            if code == 401 || code == 403 || code == 429 || code >= 500 {
+                gateway.anonymous.note_failure();
+                gateway
+                    .anonymous
+                    .mark_failure(node, Some(code), false, retry_after);
+            } else {
+                gateway.anonymous.note_neutral();
             }
         }
         if title_request && status == StatusCode::TOO_MANY_REQUESTS {
@@ -1189,7 +1375,7 @@ async fn attempt(
                 StatusCode::OK,
                 &upstream_headers,
                 output,
-                request_id,
+                &ids.request,
             );
             return Ok(AttemptResult {
                 response,
@@ -1199,13 +1385,13 @@ async fn attempt(
                 reported: false,
                 outcome: "title_fallback".into(),
                 retryable: false,
-                lease,
+                egress_key,
             });
         }
         let text = String::from_utf8_lossy(&body);
         gateway.observe(model, false, status, &text);
         let retryable = abuse::should_retry(status, &body);
-        let outcome = if usage_limit {
+        let outcome = if abuse::is_usage_limit_reached(status, &body) {
             "upstream_usage_limit"
         } else if abuse::is_network_abuse_block(status, &body) {
             "upstream_abuse_block"
@@ -1214,7 +1400,8 @@ async fn attempt(
         } else {
             "upstream_status"
         };
-        let response = errors::copy_upstream_response(status, &upstream_headers, body, request_id);
+        let response =
+            errors::copy_upstream_response(status, &upstream_headers, body.to_vec(), &ids.request);
         return Ok(AttemptResult {
             response,
             status,
@@ -1223,16 +1410,44 @@ async fn attempt(
             reported: false,
             outcome: outcome.into(),
             retryable,
-            lease,
+            egress_key,
         });
     }
-    if let Some(node) = anonymous_node.as_ref() {
+    if let Some(node) = egress.anonymous_node.as_ref() {
         gateway.anonymous.note_success();
         gateway.anonymous.mark_success(node);
     }
+    let content_type = upstream_headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let first_event_timeout =
+        Duration::from_secs(cfg.performance.first_event_timeout_seconds.max(0) as u64);
+    if (stream || forced_stream)
+        && content_type.contains("text/event-stream")
+        && !first_event_timeout.is_zero()
+    {
+        match first_event::read_first_event(&mut upstream_body, first_event_timeout).await {
+            Ok(preflight) => {
+                let stream: ByteStream = Box::pin(preflight);
+                upstream_body = stream;
+            }
+            Err(error) => {
+                if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), egress.lease.as_ref()) {
+                    pool.fail(lease, "first event timeout");
+                }
+                if let Some(node) = egress.anonymous_node.as_ref() {
+                    gateway.anonymous.note_failure();
+                    gateway
+                        .anonymous
+                        .mark_failure(node, None, true, Duration::ZERO);
+                }
+                return Err(error);
+            }
+        }
+    }
     if stream {
-        let first_event_timeout =
-            Duration::from_secs(cfg.performance.first_event_timeout_seconds.max(0) as u64);
         let resumer: Option<Arc<dyn crate::protocol::stream_resume::StreamResumer>> =
             if cfg.retry.stream_resume_enabled
                 && cfg.retry.stream_resume_max_attempts > 0
@@ -1242,23 +1457,23 @@ async fn attempt(
                 && external == Protocol::Chat
             {
                 Some(Arc::new(continuation::GatewayStreamResumer::new(
-                    client.clone(),
+                    gateway.clone(),
                     target.clone(),
-                    headers.clone(),
-                    body.clone(),
+                    ids.clone(),
+                    model.to_string(),
+                    body,
                     continuation::resolve_continuation_timeout(cfg.retry.stream_resume_timeout),
                 )))
             } else {
                 None
             };
         let mut response = Response::new(Body::from_stream(sse::transcode_response_stream(
-            upstream,
+            upstream_body,
             sse::StreamOptions {
                 from: target.protocol,
                 to: external,
                 model: target.public_model.clone(),
                 renames,
-                first_event_timeout,
                 resumer,
                 max_resumes: cfg.retry.stream_resume_max_attempts.max(0) as usize,
             },
@@ -1274,8 +1489,8 @@ async fn attempt(
         response
             .headers_mut()
             .insert("x-accel-buffering", HeaderValue::from_static("no"));
-        if let Ok(value) = HeaderValue::from_str(request_id) {
-            if !request_id.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&ids.request) {
+            if !ids.request.is_empty() {
                 response.headers_mut().insert("x-request-id", value);
             }
         }
@@ -1288,13 +1503,10 @@ async fn attempt(
             reported: false,
             outcome: "success".into(),
             retryable: false,
-            lease,
+            egress_key,
         });
     }
-    let raw = upstream.bytes().await?;
-    if raw.len() > MAX_RESPONSE_BODY {
-        return Err(anyhow!("upstream response exceeds 64 MiB"));
-    }
+    let raw = collect_stream(upstream_body, MAX_RESPONSE_BODY).await?;
     let bytes = if forced_stream {
         match crate::protocol::stream::collapse_stream(&raw, target.protocol, &target.model) {
             Ok(collapsed) => Bytes::from(collapsed),
@@ -1318,7 +1530,8 @@ async fn attempt(
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
     gateway.observe(model, true, status, "");
-    let response = errors::copy_upstream_response(StatusCode::OK, &headers_out, output, request_id);
+    let response =
+        errors::copy_upstream_response(StatusCode::OK, &headers_out, output, &ids.request);
     Ok(AttemptResult {
         response,
         status,
@@ -1327,7 +1540,7 @@ async fn attempt(
         reported: usage.total > 0,
         outcome: "success".into(),
         retryable: false,
-        lease,
+        egress_key,
     })
 }
 

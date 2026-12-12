@@ -1,4 +1,4 @@
-name: Release binaries and GHCR image
+name: Release binary
 
 on:
   push:
@@ -7,13 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v1.0.0"
+        description: "Release tag, for example v0.0.1"
         required: true
         type: string
 
 permissions:
   contents: write
-  packages: write
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
@@ -28,7 +27,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.metadata.outputs.release_tag }}
-      image_name: ${{ steps.metadata.outputs.image_name }}
     steps:
       - name: Resolve release metadata
         id: metadata
@@ -42,11 +40,10 @@ jobs:
             release_tag="$GITHUB_REF_NAME"
           fi
           if [[ ! "$release_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "Release tag must be a semantic version such as v1.0.0 or v1.0.0-rc.1" >&2
+            echo "Release tag must be a semantic version such as v0.0.1" >&2
             exit 1
           fi
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
-          echo "image_name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
   verify:
     name: Verify source
@@ -59,111 +56,57 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-verify
+      - name: Install BoringSSL build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config perl
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
 
   build:
-    name: Build ${{ matrix.target }}
+    name: Build Linux x86_64
     needs: [prepare, verify]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            archive: tar.gz
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            archive: tar.gz
-            cross: true
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-            rustflags: "-C target-feature=+crt-static"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: tar.gz
-
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-${{ matrix.target }}
+          shared-key: release-linux-x86_64
           save-if: false
-      - name: Install musl tools
-        if: contains(matrix.target, 'linux-musl') && !matrix.cross
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Install cross
-        if: matrix.cross
-        run: cargo install cross --git https://github.com/cross-rs/cross --locked
+      - name: Install BoringSSL build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config perl
       - name: Build
         shell: bash
         env:
           OPENCODE2API_VERSION: ${{ needs.prepare.outputs.release_tag }}
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: |
-          if [[ "${{ matrix.cross }}" == "true" ]]; then
-            cross build --release --target "${{ matrix.target }}"
-          else
-            cargo build --release --target "${{ matrix.target }}"
-          fi
+        run: cargo build --release
       - name: Package
         id: package
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          TARGET: ${{ matrix.target }}
-          ARCHIVE: ${{ matrix.archive }}
-          EXTENSION: ${{ endsWith(matrix.target, 'windows-msvc') && '.exe' || '' }}
+          TARGET: x86_64-unknown-linux-gnu
         run: |
           package_name="opencode2api_${RELEASE_TAG}_${TARGET}"
           mkdir -p "dist/$package_name"
-          cp "target/$TARGET/release/opencode2api${EXTENSION}" "dist/$package_name/"
+          cp target/release/opencode2api "dist/$package_name/"
           cp README.md README.zh-CN.md README.vi.md README.it.md LICENSE config.example.json "dist/$package_name/" 2>/dev/null || true
           cp -r docs "dist/$package_name/" 2>/dev/null || true
-          if [[ "$ARCHIVE" == "zip" ]]; then
-            (cd dist && zip -q -r "$package_name.zip" "$package_name")
-            echo "asset=dist/$package_name.zip" >> "$GITHUB_OUTPUT"
-          else
-            tar -C dist -czf "dist/$package_name.tar.gz" "$package_name"
-            echo "asset=dist/$package_name.tar.gz" >> "$GITHUB_OUTPUT"
-          fi
+          tar -C dist -czf "dist/$package_name.tar.gz" "$package_name"
+          echo "asset=dist/$package_name.tar.gz" >> "$GITHUB_OUTPUT"
           echo "name=$package_name" >> "$GITHUB_OUTPUT"
+          sha256sum target/release/opencode2api > SHA256SUMS
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode2api-Linux
+          path: |
+            target/release/opencode2api
+            SHA256SUMS
+          if-no-files-found: error
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           files: ${{ steps.package.outputs.asset }}
           fail_on_unmatched_files: true
-
-  image:
-    name: Build GHCR image
-    needs: [prepare, verify, build]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ${{ needs.prepare.outputs.image_name }}:${{ needs.prepare.outputs.release_tag }}
-            ${{ needs.prepare.outputs.image_name }}:latest
-          build-args: |
-            VERSION=${{ needs.prepare.outputs.release_tag }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max

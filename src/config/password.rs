@@ -12,8 +12,8 @@ const SALT_LENGTH: usize = 16;
 const KEY_LENGTH: usize = 32;
 
 pub fn hash_password(password: &str) -> Result<String> {
-    if password.len() < 10 {
-        bail!("webui password must contain at least 10 characters");
+    if password.len() < 6 {
+        bail!("webui password must contain at least 6 characters");
     }
     let mut salt = [0u8; SALT_LENGTH];
     rand::rngs::OsRng.fill_bytes(&mut salt);

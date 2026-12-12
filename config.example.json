@@ -1,5 +1,5 @@
 {
-  "listen": "127.0.0.1:8080",
+  "listen": "127.0.0.1:18080",
   "server_keys": ["change-this-local-key"],
   "zen_keys": [],
   "go_keys": [],
@@ -56,7 +56,7 @@
   },
   "webui": {
     "enabled": true,
-    "listen": "0.0.0.0:8081",
+    "listen": "0.0.0.0:18081",
     "username": "admin",
     "password": "change-this-admin-password",
     "session_ttl_minutes": 720

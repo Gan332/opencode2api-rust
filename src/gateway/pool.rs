@@ -1,6 +1,8 @@
 //! Proxy transports and the anonymous free-tier exit pool.
 
 use crate::config::{self, Config};
+use crate::httpx;
+use anyhow::Result;
 use once_cell::sync::Lazy;
 use reqwest::Client;
 use std::collections::hash_map::DefaultHasher;
@@ -21,6 +23,7 @@ pub struct ProxyTransport {
     pub pool: bool,
     pub keys_only: bool,
     pub client: Client,
+    pub bun: Option<Arc<httpx::Transport>>,
     healthy: AtomicBool,
     blocked_until: AtomicU64,
 }
@@ -44,6 +47,21 @@ pub struct ProxyTransports {
     pub items: Vec<Arc<ProxyTransport>>,
 }
 
+pub fn build_bun_transport(cfg: &Config, proxy: Option<url::Url>) -> Result<httpx::Transport> {
+    httpx::Transport::new(httpx::TransportOptions {
+        proxy,
+        connect_timeout: Duration::from_secs(cfg.performance.connect_timeout_seconds.max(1) as u64),
+        response_header_timeout: cfg
+            .performance
+            .attempt_timeout(Duration::from_secs(cfg.retry.timeout_seconds.max(1) as u64)),
+        idle_timeout: Duration::from_secs(cfg.performance.idle_conn_timeout_seconds.max(1) as u64),
+        max_idle_per_host: cfg.performance.max_idle_conns_per_host.max(1) as usize,
+        keep_alive: true,
+        bun: true,
+        ..Default::default()
+    })
+}
+
 impl ProxyTransports {
     pub fn from_config(cfg: &Config) -> Arc<Self> {
         let connect = Duration::from_secs(cfg.performance.connect_timeout_seconds.max(1) as u64);
@@ -65,12 +83,19 @@ impl ProxyTransports {
                 }
             }
             let client = builder.build().unwrap_or_else(|_| Client::new());
+            let proxy_url = if !direct && !clean.is_empty() {
+                url::Url::parse(&clean).ok()
+            } else {
+                None
+            };
+            let bun = build_bun_transport(cfg, proxy_url).ok().map(Arc::new);
             items.push(Arc::new(ProxyTransport {
                 index,
                 name: clean,
                 pool,
                 keys_only: false,
                 client,
+                bun,
                 healthy: AtomicBool::new(true),
                 blocked_until: AtomicU64::new(0),
             }));
@@ -114,6 +139,10 @@ pub struct AnonymousNode {
 impl AnonymousNode {
     pub fn client(&self) -> Client {
         self.proxy.client.clone()
+    }
+
+    pub fn bun_transport(&self) -> Option<Arc<httpx::Transport>> {
+        self.proxy.bun.clone()
     }
 
     pub fn name(&self) -> &str {

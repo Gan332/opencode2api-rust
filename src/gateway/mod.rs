@@ -876,7 +876,6 @@ async fn handle_inference(
     let response_request_id = request_ids.request.clone();
     let result = attempt_with_retries(
         &gateway,
-        &headers,
         &mut payload,
         external,
         &model,
@@ -1193,7 +1192,6 @@ fn encode_anonymous_body(payload: &JMap, protocol: Protocol, v1: bool) -> Result
 #[allow(clippy::ptr_arg)]
 async fn attempt_with_retries(
     gateway: &Arc<Gateway>,
-    headers: &HeaderMap,
     payload: &mut JMap,
     external: Protocol,
     model: &str,
@@ -1205,7 +1203,7 @@ async fn attempt_with_retries(
     let mut last_error: Option<anyhow::Error> = None;
     let mut tried_egresses = HashSet::new();
     for number in 1..=limit {
-        match attempt(gateway, headers, payload, external, model, alias, ids).await {
+        match attempt(gateway, payload, external, model, alias, ids).await {
             Ok(result) => {
                 let retryable = result.retryable;
                 if let Some(key) = result.egress_key.as_ref() {
@@ -1263,7 +1261,6 @@ struct AttemptResult {
 #[allow(clippy::ptr_arg)]
 async fn attempt(
     gateway: &Arc<Gateway>,
-    headers: &HeaderMap,
     payload: &mut JMap,
     external: Protocol,
     model: &str,

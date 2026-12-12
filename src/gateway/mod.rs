@@ -72,7 +72,11 @@ pub struct KeyStatus {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bound: bool,
     pub failures: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cooldown_until: Option<OffsetDateTime>,
 }
 

@@ -72,7 +72,10 @@ pub struct CatalogSnapshot {
     pub go: usize,
     pub total: usize,
     pub exposed: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub updated_at: Option<OffsetDateTime>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub cache_source: String,

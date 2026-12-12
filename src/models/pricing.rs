@@ -57,14 +57,20 @@ pub struct AnonymousDecision {
 pub struct MetadataSnapshot {
     pub ready: bool,
     pub models: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub updated_at: Option<OffsetDateTime>,
     pub stale: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_error: String,
     #[serde(skip)]
     pub cache_path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_refresh: Option<OffsetDateTime>,
 }
 

@@ -26,9 +26,13 @@ pub struct Availability {
     pub model: String,
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::jsonutil::time_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub checked_at: Option<OffsetDateTime>,
-    #[serde(default)]
+    #[serde(default, with = "crate::jsonutil::time_opt")]
     pub next_check: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
@@ -42,7 +46,11 @@ pub struct Availability {
     pub probe_version: i32,
     #[serde(default)]
     pub auto_effort: EffortProbe,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "crate::jsonutil::time_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub effort_checked_at: Option<OffsetDateTime>,
 }
 

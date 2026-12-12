@@ -157,3 +157,33 @@ pub fn first_string(values: &[String]) -> String {
         .unwrap_or_default()
         .to_string()
 }
+
+/// Serializes optional timestamps as RFC 3339 strings and still accepts the
+/// legacy numeric tuple layout used by older cache files.
+pub mod time_opt {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_json::Value;
+    use time::format_description::well_known::Rfc3339;
+    use time::OffsetDateTime;
+
+    pub fn serialize<S>(value: &Option<OffsetDateTime>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        time::serde::rfc3339::option::serialize(value, serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<OffsetDateTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Null => None,
+            Value::String(text) if text.is_empty() => None,
+            Value::String(text) => {
+                Some(OffsetDateTime::parse(&text, &Rfc3339).map_err(serde::de::Error::custom)?)
+            }
+            other => Some(OffsetDateTime::deserialize(other).map_err(serde::de::Error::custom)?),
+        })
+    }
+}

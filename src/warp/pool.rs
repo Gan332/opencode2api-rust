@@ -84,7 +84,7 @@ fn trim_devices(devices: &mut Vec<CachedRegistration>) {
         - time::Duration::seconds(DEVICE_CACHE_TTL.as_secs().min(i64::MAX as u64) as i64);
     devices.retain(|entry| entry.saved_at.map(|saved| saved >= cutoff).unwrap_or(false));
     if devices.len() > DEVICE_CACHE_LIMIT {
-        devices.sort_by(|left, right| right.saved_at.cmp(&left.saved_at));
+        devices.sort_by_key(|left| std::cmp::Reverse(left.saved_at));
         devices.truncate(DEVICE_CACHE_LIMIT);
     }
 }

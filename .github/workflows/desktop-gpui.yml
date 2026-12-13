@@ -52,4 +52,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Build
-        run: cargo build --locked
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencode2api-desktop-gpui-linux-x86_64
+          path: desktop-gpui/target/release/opencode2api-desktop-gpui
+          if-no-files-found: error

@@ -80,3 +80,25 @@ jobs:
           name: opencode2api-Linux
           path: target/release/opencode2api
           if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-windows-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build release binary
+        run: cargo build --release
+      - name: Verify single-file executable
+        shell: pwsh
+        run: if (-not (Test-Path target/release/opencode2api.exe)) { throw "target/release/opencode2api.exe is missing" }
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode2api-Windows
+          path: target/release/opencode2api.exe
+          if-no-files-found: error

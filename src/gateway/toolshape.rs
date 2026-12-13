@@ -143,29 +143,59 @@ fn concat_candidates(lists: &[Vec<String>]) -> Vec<String> {
 }
 
 pub fn official_tool_candidates(official: &str) -> Vec<String> {
+    official_tool_candidates_for(official, false)
+}
+
+fn official_tool_candidates_for(official: &str, codex_client: bool) -> Vec<String> {
     match official.to_ascii_lowercase().as_str() {
-        "bash" | "shell" => native_then_shell(&["Bash"]),
+        "bash" | "shell" => native_then_shell(&["Bash", "bash", "sh", "shell", "Shell"]),
         "edit" => {
-            let mut names = concat_candidates(&[
-                vec!["Edit".to_string(), "MultiEdit".to_string()],
-                patch_tool_candidates(),
-            ]);
+            let mut names = if codex_client {
+                concat_candidates(&[
+                    patch_tool_candidates(),
+                    vec![
+                        "edit".to_string(),
+                        "Edit".to_string(),
+                        "MultiEdit".to_string(),
+                    ],
+                ])
+            } else {
+                concat_candidates(&[
+                    vec![
+                        "edit".to_string(),
+                        "Edit".to_string(),
+                        "MultiEdit".to_string(),
+                    ],
+                    patch_tool_candidates(),
+                ])
+            };
             names.push("exec_command".to_string());
             names
         }
-        "execute" => native_then_shell(&[]),
-        "glob" => native_then_shell(&["Glob"]),
-        "grep" => native_then_shell(&["Grep"]),
+        "execute" => native_then_shell(&["execute", "Execute", "exec", "code_execute"]),
+        "glob" => native_then_shell(&["glob", "Glob"]),
+        "grep" => native_then_shell(&["grep", "Grep"]),
         "question" => native_then_shell(&["question", "AskUserQuestion", "request_user_input"]),
-        "read" => native_then_shell(&["Read"]),
-        "skill" => native_then_shell(&["Skill"]),
-        "subagent" | "task" => native_then_shell(&["Agent", "Task", "Subagent", "spawn_agent"]),
-        "todowrite" => native_then_shell(&["TodoWrite", "update_plan"]),
-        "webfetch" => native_then_shell(&["WebFetch"]),
-        "websearch" => native_then_shell(&["WebSearch"]),
+        "read" => native_then_shell(&["read", "Read"]),
+        "skill" => native_then_shell(&["skill", "Skill"]),
+        "subagent" | "task" => {
+            native_then_shell(&["Agent", "Task", "Subagent", "spawn_agent", "subagent"])
+        }
+        "todowrite" => native_then_shell(&["TodoWrite", "update_plan", "todowrite"]),
+        "webfetch" => native_then_shell(&["WebFetch", "webfetch"]),
+        "websearch" => native_then_shell(&["WebSearch", "websearch"]),
         "write" => {
-            let mut names =
-                concat_candidates(&[vec!["Write".to_string()], patch_tool_candidates()]);
+            let mut names = if codex_client {
+                concat_candidates(&[
+                    patch_tool_candidates(),
+                    vec!["write".to_string(), "Write".to_string()],
+                ])
+            } else {
+                concat_candidates(&[
+                    vec!["write".to_string(), "Write".to_string()],
+                    patch_tool_candidates(),
+                ])
+            };
             names.push("exec_command".to_string());
             names
         }
@@ -524,8 +554,11 @@ fn bind_official_tool_aliases(
     official_names: &[String],
     _platform: &str,
 ) {
+    let codex_client = declared_names
+        .iter()
+        .any(|name| same_tool_name(name, "exec_command"));
     for official in official_names {
-        for candidate in official_tool_candidates(official) {
+        for candidate in official_tool_candidates_for(official, codex_client) {
             if renames.official(official).is_some() {
                 break;
             }
@@ -1274,4 +1307,133 @@ pub fn needs_shaping(protocol: Protocol, payload: &Value, free_tier: bool) -> bo
 
 pub fn restore_tool_renames(body: &[u8], protocol: Protocol, renames: &ToolRenames) -> Vec<u8> {
     crate::protocol::response::rename_response_tool(body, protocol, renames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(tools: Value) -> (Value, ToolRenames) {
+        let mut payload = json!({
+            "model": "test-model",
+            "stream": true,
+            "tools": tools
+        });
+        let renames = rename_and_complete_tools(
+            payload.as_object_mut().expect("payload is an object"),
+            Protocol::Responses,
+            false,
+            "linux",
+        )
+        .expect("tools are reshaped");
+        (payload, renames)
+    }
+
+    fn exec_command_tool() -> Value {
+        json!({
+            "type": "function",
+            "name": "exec_command",
+            "description": "Run a command",
+            "parameters": {
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+                "required": ["cmd"]
+            }
+        })
+    }
+
+    fn apply_patch_tool() -> Value {
+        json!({
+            "type": "custom",
+            "name": "apply_patch",
+            "description": "Edit files",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}
+        })
+    }
+
+    fn transform(renames: &ToolRenames, official: &str, arguments: Value) -> Value {
+        let function = renames
+            .argument_transform(official)
+            .unwrap_or_else(|| panic!("{official} has an argument transform"));
+        let rewritten = function(&arguments.to_string()).expect("tool arguments are rewritten");
+        serde_json::from_str(&rewritten).expect("rewritten arguments are JSON")
+    }
+
+    #[test]
+    fn codex_apply_patch_binds_file_tools_directly() {
+        let (_payload, renames) = shape(json!([exec_command_tool(), apply_patch_tool()]));
+        assert_eq!(renames.official("write").as_deref(), Some("apply_patch"));
+        assert_eq!(renames.official("edit").as_deref(), Some("apply_patch"));
+        assert_eq!(renames.official("patch").as_deref(), Some("apply_patch"));
+        assert!(renames.is_custom("apply_patch"));
+        assert_eq!(renames.official("read").as_deref(), Some("exec_command"));
+
+        let write = transform(
+            &renames,
+            "write",
+            json!({"path": "notes.txt", "content": "hello\nworld\n"}),
+        );
+        assert_eq!(
+            write.get("input").and_then(Value::as_str),
+            Some("*** Begin Patch\n*** Add File: notes.txt\n+hello\n+world\n*** End Patch\n")
+        );
+
+        let patch = transform(
+            &renames,
+            "patch",
+            json!({"patchText": "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch\n"}),
+        );
+        assert_eq!(
+            patch.get("input").and_then(Value::as_str),
+            Some("*** Begin Patch\n*** Delete File: old.txt\n*** End Patch\n")
+        );
+    }
+
+    #[test]
+    fn codex_client_prefers_apply_patch_over_write_and_edit() {
+        let (_payload, renames) = shape(json!([
+            exec_command_tool(),
+            apply_patch_tool(),
+            json!({"type": "function", "name": "write", "parameters": {"type": "object", "properties": {}}}),
+            json!({"type": "function", "name": "edit", "parameters": {"type": "object", "properties": {}}})
+        ]));
+        assert_eq!(renames.official("write").as_deref(), Some("apply_patch"));
+        assert_eq!(renames.official("edit").as_deref(), Some("apply_patch"));
+    }
+
+    #[test]
+    fn declared_shell_tool_binds_without_exec_transform() {
+        let (_payload, renames) = shape(json!([{
+            "type": "function",
+            "name": "shell",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+        }]));
+        assert_eq!(renames.official("shell").as_deref(), Some("shell"));
+        assert!(renames.argument_transform("shell").is_none());
+    }
+
+    #[test]
+    fn declared_execute_tool_binds_directly() {
+        let (_payload, renames) = shape(json!([{
+            "type": "function",
+            "name": "execute",
+            "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}
+        }]));
+        assert_eq!(renames.official("execute").as_deref(), Some("execute"));
+        assert!(renames.argument_transform("execute").is_none());
+    }
+
+    #[test]
+    fn exec_only_client_falls_back_to_shell_transforms() {
+        let (_payload, renames) = shape(json!([exec_command_tool()]));
+        assert_eq!(renames.official("read").as_deref(), Some("exec_command"));
+        assert_eq!(renames.official("write").as_deref(), Some("exec_command"));
+        let read = transform(&renames, "read", json!({"path": "notes.txt"}));
+        assert!(read.get("cmd").and_then(Value::as_str).is_some());
+        let execute = transform(&renames, "execute", json!({}));
+        assert!(execute
+            .get("cmd")
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| cmd.contains("execute is not available")));
+    }
 }

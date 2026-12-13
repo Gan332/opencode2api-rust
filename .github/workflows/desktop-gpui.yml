@@ -1,0 +1,55 @@
+name: Desktop GPUI
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "desktop-gpui/**"
+      - ".github/workflows/desktop-gpui.yml"
+  pull_request:
+    paths:
+      - "desktop-gpui/**"
+      - ".github/workflows/desktop-gpui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-gpui-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: Build desktop-gpui
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop-gpui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop-gpui -> target"
+          shared-key: desktop-gpui
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install GPUI system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config clang libclang-dev nasm \
+            libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libxext-dev \
+            libvulkan-dev libegl1-mesa-dev
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Build
+        run: cargo build --locked

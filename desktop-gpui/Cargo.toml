@@ -1,0 +1,14 @@
+[package]
+name = "opencode2api-desktop-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native GPUI desktop shell for OpenCode2API"
+
+[dependencies]
+gpui-kit = "0.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

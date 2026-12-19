@@ -29,26 +29,117 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const MTU: usize = 1280;
-const TCP_RX_BUFFER: usize = 256 * 1024;
+const TCP_RX_BUFFER: usize = 512 * 1024;
 const TCP_TX_BUFFER: usize = 256 * 1024;
+const TIMER_INTERVAL: StdDuration = StdDuration::from_millis(100);
+#[cfg(not(unix))]
 const TICK: StdDuration = StdDuration::from_millis(2);
+
+/// Cross-thread wakeup used to interrupt the tunnel's idle wait.
+#[derive(Clone, Default)]
+struct Notifier {
+    #[cfg(unix)]
+    wake: Option<Arc<WakeFd>>,
+}
+
+impl Notifier {
+    fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            wake: WakeFd::new(),
+        }
+    }
+
+    fn notify(&self) {
+        #[cfg(unix)]
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
+    }
+
+    #[cfg(unix)]
+    fn drain(&self) {
+        if let Some(wake) = &self.wake {
+            wake.drain();
+        }
+    }
+}
+
+#[cfg(unix)]
+struct WakeFd {
+    fd: std::os::unix::io::RawFd,
+}
+
+#[cfg(unix)]
+impl WakeFd {
+    fn new() -> Option<Arc<Self>> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        Some(Arc::new(Self { fd }))
+    }
+
+    fn notify(&self) {
+        let value: u64 = 1;
+        unsafe {
+            libc::write(
+                self.fd,
+                &value as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+
+    fn drain(&self) {
+        let mut value: u64 = 0;
+        unsafe {
+            libc::read(
+                self.fd,
+                &mut value as *mut u64 as *mut libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
 
 /// A TCP stream carried by the userspace WARP stack.
 pub struct WarpStream {
     read_rx: UnboundedReceiver<Vec<u8>>,
     write_tx: UnboundedSender<Vec<u8>>,
+    notifier: Notifier,
     pending: Vec<u8>,
     offset: usize,
 }
 
 impl WarpStream {
-    fn new(read_rx: UnboundedReceiver<Vec<u8>>, write_tx: UnboundedSender<Vec<u8>>) -> Self {
+    fn new(
+        read_rx: UnboundedReceiver<Vec<u8>>,
+        write_tx: UnboundedSender<Vec<u8>>,
+        notifier: Notifier,
+    ) -> Self {
         Self {
             read_rx,
             write_tx,
+            notifier,
             pending: Vec::new(),
             offset: 0,
         }
+    }
+}
+
+impl Drop for WarpStream {
+    fn drop(&mut self) {
+        self.notifier.notify();
     }
 }
 
@@ -92,7 +183,10 @@ impl AsyncWrite for WarpStream {
             return Poll::Ready(Ok(0));
         }
         match self.write_tx.send(buf.to_vec()) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
+            Ok(()) => {
+                self.notifier.notify();
+                Poll::Ready(Ok(buf.len()))
+            }
             Err(_) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "WARP stream is closed",
@@ -122,12 +216,16 @@ struct Conn {
     handle: SocketHandle,
     read_tx: UnboundedSender<Vec<u8>>,
     write_rx: UnboundedReceiver<Vec<u8>>,
+    write_pending: Vec<u8>,
+    write_offset: usize,
+    read_buffer: Vec<u8>,
     closing: bool,
 }
 
 /// Owns the tunnel thread and the local SOCKS5 listener.
 pub struct Tunnel {
     commands: UnboundedSender<Command>,
+    notifier: Notifier,
     alive: Arc<AtomicBool>,
     socks_addr: SocketAddr,
     join: Mutex<Option<JoinHandle<()>>>,
@@ -152,6 +250,8 @@ impl Tunnel {
             .map_err(|error| anyhow!("read WARP SOCKS5 address: {error}"))?;
         let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
         let alive = Arc::new(AtomicBool::new(true));
+        let notifier = Notifier::new();
+        let thread_notifier = notifier.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let alive_thread = alive.clone();
         let join = std::thread::Builder::new()
@@ -165,6 +265,7 @@ impl Tunnel {
                     source,
                     initial_peer,
                     command_rx,
+                    thread_notifier,
                     alive_thread,
                     &ready_tx,
                 );
@@ -190,6 +291,7 @@ impl Tunnel {
         }
         let tunnel = Arc::new(Self {
             commands: command_tx,
+            notifier,
             alive,
             socks_addr,
             join: Mutex::new(Some(join)),
@@ -212,7 +314,9 @@ impl Tunnel {
     }
 
     pub fn set_endpoint(&self, address: SocketAddr) {
-        let _ = self.commands.send(Command::SetEndpoint(address));
+        if self.commands.send(Command::SetEndpoint(address)).is_ok() {
+            self.notifier.notify();
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -234,6 +338,7 @@ impl Tunnel {
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("WARP tunnel is closed"))?;
+        self.notifier.notify();
         reply_rx
             .await
             .map_err(|_| anyhow!("WARP tunnel dropped the dial request"))?
@@ -242,6 +347,7 @@ impl Tunnel {
     pub fn close(&self) {
         self.alive.store(false, Ordering::Relaxed);
         let _ = self.commands.send(Command::Shutdown);
+        self.notifier.notify();
         if let Some(join) = self.join.lock().take() {
             let _ = join.join();
         }
@@ -252,6 +358,7 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         let _ = self.commands.send(Command::Shutdown);
+        self.notifier.notify();
         if let Some(join) = self.join.get_mut().take() {
             let _ = join.join();
         }
@@ -305,6 +412,51 @@ fn bind_udp(address: SocketAddr) -> Option<UdpSocket> {
     Some(socket)
 }
 
+impl Notifier {
+    fn wait(&self, udp: &UdpEndpoints, timeout: StdDuration) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let mut fds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 3];
+            let mut count = 0usize;
+            if let Some(wake) = &self.wake {
+                fds[count] = libc::pollfd {
+                    fd: wake.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                count += 1;
+            }
+            for socket in [udp.v4.as_ref(), udp.v6.as_ref()].into_iter().flatten() {
+                fds[count] = libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                count += 1;
+            }
+            if count == 0 {
+                std::thread::sleep(timeout);
+                return;
+            }
+            let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, millis) };
+            if ready > 0 {
+                self.drain();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = udp;
+            std::thread::sleep(TICK.min(timeout));
+        }
+    }
+}
+
 struct QueueRxToken {
     packet: Vec<u8>,
 }
@@ -329,11 +481,14 @@ impl TxToken for WarpTxToken {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut packet = vec![0u8; len];
-        let result = f(&mut packet);
-        let capacity = len.max(160) + 64;
-        let mut output = vec![0u8; capacity];
-        let tunn_result = self.tunn.borrow_mut().encapsulate(&packet, &mut output);
+        let len = len.min(MTU);
+        let mut packet = [0u8; MTU];
+        let result = f(&mut packet[..len]);
+        let mut output = [0u8; MTU + 256];
+        let tunn_result = self
+            .tunn
+            .borrow_mut()
+            .encapsulate(&packet[..len], &mut output);
         if let TunnResult::WriteToNetwork(datagram) = tunn_result {
             if let Some(udp) = self.udp.as_ref() {
                 let _ = udp.send_to(datagram, self.peer);
@@ -353,50 +508,38 @@ struct WarpTunnelDevice {
 impl WarpTunnelDevice {
     fn inject(&mut self, datagram: &[u8], source: SocketAddr) {
         let tunn = self.tunn.clone();
-        let mut output = vec![0u8; MTU + 256];
+        let mut output = [0u8; MTU + 256];
         let mut borrow = tunn.borrow_mut();
         let result = borrow.decapsulate(Some(source.ip()), datagram, &mut output);
-        let mut outgoing = Vec::new();
-        Self::collect(result, &mut self.queue, &mut outgoing);
+        match result {
+            TunnResult::WriteToNetwork(packet) => self.send_datagram(packet),
+            TunnResult::WriteToTunnelV4(packet, _) => self.queue.push_back(packet.to_vec()),
+            TunnResult::WriteToTunnelV6(packet, _) => self.queue.push_back(packet.to_vec()),
+            TunnResult::Done | TunnResult::Err(_) => {}
+        }
         loop {
-            let mut output = vec![0u8; MTU + 256];
             let result = borrow.decapsulate(None, &[], &mut output);
             match result {
-                TunnResult::WriteToNetwork(packet) => outgoing.push(packet.to_vec()),
+                TunnResult::WriteToNetwork(packet) => self.send_datagram(packet),
                 TunnResult::WriteToTunnelV4(packet, _) => self.queue.push_back(packet.to_vec()),
                 TunnResult::WriteToTunnelV6(packet, _) => self.queue.push_back(packet.to_vec()),
                 TunnResult::Done | TunnResult::Err(_) => break,
             }
         }
-        drop(borrow);
-        for packet in outgoing {
-            self.send_datagram(&packet);
-        }
-    }
-
-    fn collect(result: TunnResult<'_>, queue: &mut VecDeque<Vec<u8>>, outgoing: &mut Vec<Vec<u8>>) {
-        match result {
-            TunnResult::WriteToNetwork(packet) => outgoing.push(packet.to_vec()),
-            TunnResult::WriteToTunnelV4(packet, _) => queue.push_back(packet.to_vec()),
-            TunnResult::WriteToTunnelV6(packet, _) => queue.push_back(packet.to_vec()),
-            TunnResult::Done | TunnResult::Err(_) => {}
-        }
     }
 
     fn update_timers(&mut self) {
         let tunn = self.tunn.clone();
+        let mut output = [0u8; MTU + 256];
         let mut borrow = tunn.borrow_mut();
-        let mut outgoing = Vec::new();
         loop {
-            let mut output = vec![0u8; MTU + 256];
-            match borrow.update_timers(&mut output) {
-                TunnResult::WriteToNetwork(packet) => outgoing.push(packet.to_vec()),
-                _ => break,
+            let result = borrow.update_timers(&mut output);
+            match result {
+                TunnResult::WriteToNetwork(packet) => self.send_datagram(packet),
+                TunnResult::WriteToTunnelV4(packet, _) => self.queue.push_back(packet.to_vec()),
+                TunnResult::WriteToTunnelV6(packet, _) => self.queue.push_back(packet.to_vec()),
+                TunnResult::Done | TunnResult::Err(_) => break,
             }
-        }
-        drop(borrow);
-        for packet in outgoing {
-            self.send_datagram(&packet);
         }
     }
 
@@ -472,6 +615,7 @@ struct StackState {
     next_id: u64,
     conns: HashMap<u64, Conn>,
     dials: Vec<(SocketAddr, tokio::sync::oneshot::Sender<Result<WarpStream>>)>,
+    notifier: Notifier,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,6 +627,7 @@ fn run_tunnel(
     source: Option<Ipv6Addr>,
     initial_peer: SocketAddr,
     mut commands: UnboundedReceiver<Command>,
+    notifier: Notifier,
     alive: Arc<AtomicBool>,
     ready: &std::sync::mpsc::Sender<Result<()>>,
 ) -> Result<()> {
@@ -520,6 +665,7 @@ fn run_tunnel(
         next_id: 1,
         conns: HashMap::new(),
         dials: Vec::new(),
+        notifier,
     };
     let mut buffer = vec![0u8; 65535];
     let mut last_tick = std::time::Instant::now();
@@ -535,10 +681,9 @@ fn run_tunnel(
             }
         }
         while let Some((size, source)) = state.device.udp.receive(&mut buffer) {
-            let datagram = buffer[..size].to_vec();
-            state.device.inject(&datagram, source);
+            state.device.inject(&buffer[..size], source);
         }
-        if last_tick.elapsed() >= StdDuration::from_millis(100) {
+        if last_tick.elapsed() >= TIMER_INTERVAL {
             last_tick = std::time::Instant::now();
             state.device.update_timers();
         }
@@ -548,9 +693,24 @@ fn run_tunnel(
             .interface
             .poll(now, &mut state.device, &mut state.sockets);
         service_conns(&mut state);
-        std::thread::sleep(TICK);
+        let now = smol_now();
+        state
+            .interface
+            .poll(now, &mut state.device, &mut state.sockets);
+        let timeout = wait_timeout(&mut state);
+        state.notifier.wait(&state.device.udp, timeout);
     }
     Ok(())
+}
+
+fn wait_timeout(state: &mut StackState) -> StdDuration {
+    let now = smol_now();
+    state
+        .interface
+        .poll_delay(now, &state.sockets)
+        .map(|duration| StdDuration::from_micros(duration.total_micros()))
+        .unwrap_or(TIMER_INTERVAL)
+        .clamp(StdDuration::from_millis(1), TIMER_INTERVAL)
 }
 
 fn service_dials(state: &mut StackState) {
@@ -560,6 +720,8 @@ fn service_dials(state: &mut StackState) {
             tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUFFER]),
             tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUFFER]),
         );
+        socket.set_nagle_enabled(false);
+        socket.set_ack_delay(None);
         let local_port = 20000 + (random_u16() % 40000);
         let result = socket.connect(
             state.interface.context(),
@@ -581,10 +743,17 @@ fn service_dials(state: &mut StackState) {
                 handle,
                 read_tx,
                 write_rx,
+                write_pending: Vec::new(),
+                write_offset: 0,
+                read_buffer: vec![0u8; 32 * 1024],
                 closing: false,
             },
         );
-        let _ = reply.send(Ok(WarpStream::new(read_rx, write_tx)));
+        let _ = reply.send(Ok(WarpStream::new(
+            read_rx,
+            write_tx,
+            state.notifier.clone(),
+        )));
     }
 }
 
@@ -601,11 +770,10 @@ fn service_conns(state: &mut StackState) {
                 if !socket.can_recv() {
                     break;
                 }
-                let mut chunk = vec![0u8; 32 * 1024];
-                match socket.recv_slice(&mut chunk) {
+                match socket.recv_slice(&mut conn.read_buffer) {
                     Ok(0) => break,
                     Ok(size) => {
-                        chunk.truncate(size);
+                        let chunk = conn.read_buffer[..size].to_vec();
                         if conn.read_tx.send(chunk).is_err() {
                             break;
                         }
@@ -614,27 +782,38 @@ fn service_conns(state: &mut StackState) {
                 }
             }
         }
-        if !conn.closing && socket.may_send() {
+        if socket.may_send() {
             loop {
-                match conn.write_rx.try_recv() {
-                    Ok(chunk) => {
-                        let mut offset = 0;
-                        while offset < chunk.len() {
-                            match socket.send_slice(&chunk[offset..]) {
-                                Ok(0) => break,
-                                Ok(size) => offset += size,
-                                Err(_) => break,
+                if conn.write_offset < conn.write_pending.len() {
+                    match socket.send_slice(&conn.write_pending[conn.write_offset..]) {
+                        Ok(0) => break,
+                        Ok(size) => {
+                            conn.write_offset += size;
+                            if conn.write_offset >= conn.write_pending.len() {
+                                conn.write_pending.clear();
+                                conn.write_offset = 0;
+                            } else {
+                                break;
                             }
                         }
+                        Err(_) => break,
                     }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        conn.closing = true;
-                        break;
+                } else if conn.closing {
+                    break;
+                } else {
+                    match conn.write_rx.try_recv() {
+                        Ok(chunk) => {
+                            conn.write_pending = chunk;
+                            conn.write_offset = 0;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            conn.closing = true;
+                        }
                     }
                 }
             }
-            if conn.closing {
+            if conn.closing && conn.write_offset >= conn.write_pending.len() {
                 socket.close();
             }
         }
@@ -670,6 +849,7 @@ async fn socks_accept_loop(listener: tokio::net::TcpListener, tunnel: Weak<Tunne
 }
 
 async fn handle_socks(mut client: tokio::net::TcpStream, tunnel: Arc<Tunnel>) -> Result<()> {
+    let _ = client.set_nodelay(true);
     let mut header = [0u8; 2];
     client.read_exact(&mut header).await?;
     if header[0] != 5 {

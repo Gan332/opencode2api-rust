@@ -20,5 +20,8 @@ Then:
 cargo run
 ```
 
+The login screen connects to the gateway WebUI/admin listener
+(default `http://127.0.0.1:18081`).
+
 The crate is independent from the gateway package, so it has its own
 `Cargo.lock` and does not affect the server build.

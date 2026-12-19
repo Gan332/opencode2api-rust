@@ -266,7 +266,7 @@ impl ApiClient {
 pub fn normalize_base(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Ok("http://127.0.0.1:8081".to_string());
+        return Ok("http://127.0.0.1:18081".to_string());
     }
     if trimmed
         .chars()

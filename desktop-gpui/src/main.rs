@@ -335,7 +335,7 @@ fn open_in_browser(url: &str) -> bool {
 fn public_base_url(listen: &str) -> String {
     let trimmed = listen.trim();
     if trimmed.is_empty() {
-        return "http://127.0.0.1:8080".into();
+        return "http://127.0.0.1:18080".into();
     }
     let host_port = if let Some(rest) = trimmed.strip_prefix("0.0.0.0:") {
         format!("127.0.0.1:{rest}")
@@ -566,7 +566,7 @@ struct DesktopApp {
 impl DesktopApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let base_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8081"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:18081"));
         let username_input = cx.new(|cx| InputState::new(window, cx).placeholder("admin"));
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)

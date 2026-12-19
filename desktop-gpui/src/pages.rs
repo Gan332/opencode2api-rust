@@ -988,11 +988,11 @@ impl DesktopApp {
         let api_listen = value_at(config, "effective.listen")
             .and_then(Value::as_str)
             .or_else(|| config.get("listen").and_then(Value::as_str))
-            .unwrap_or("127.0.0.1:8080");
+            .unwrap_or("127.0.0.1:18080");
         let webui_listen = value_at(config, "effective.webui_listen")
             .and_then(Value::as_str)
             .or_else(|| value_at(config, "webui.listen").and_then(Value::as_str))
-            .unwrap_or("127.0.0.1:8081");
+            .unwrap_or("127.0.0.1:18081");
         let webui_enabled = value_at(config, "effective.webui_enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true);

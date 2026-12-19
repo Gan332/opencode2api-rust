@@ -5,8 +5,9 @@
 use crate::protocol::tools::{client_tool_wire_name, fold_tool_name, ToolRenames};
 use crate::protocol::Protocol;
 use once_cell::sync::Lazy;
+use parking_lot::RwLock;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const V2_JSON: &[u8] = include_bytes!("assets/opencode_tools.json");
 const V1_JSON: &[u8] = include_bytes!("assets/opencode_tools_v1.json");
@@ -37,7 +38,10 @@ pub struct OfficialDefinition {
 struct OfficialTools {
     v2: BTreeMap<String, OfficialDefinition>,
     v1: BTreeMap<String, OfficialDefinition>,
+    v2_order: Vec<String>,
     v1_order: Vec<String>,
+    v2_set: BTreeSet<String>,
+    v1_set: BTreeSet<String>,
 }
 
 static OFFICIAL: Lazy<OfficialTools> = Lazy::new(load_official_tools);
@@ -113,8 +117,16 @@ fn official_tool_definition(name: &str, v1: bool) -> Option<&'static OfficialDef
     }
 }
 
+fn official_tool_name_set_ref(v1: bool) -> &'static BTreeSet<String> {
+    if v1 {
+        &OFFICIAL.v1_set
+    } else {
+        &OFFICIAL.v2_set
+    }
+}
+
 pub fn official_tool_name_set(v1: bool) -> BTreeSet<String> {
-    official_tool_names(v1).into_iter().collect()
+    official_tool_name_set_ref(v1).clone()
 }
 
 fn native_then_shell(names: &[&str]) -> Vec<String> {
@@ -271,11 +283,31 @@ pub fn official_tool(protocol: Protocol, name: &str, v1: bool, platform: &str) -
     }
 }
 
+type ToolsetKey = (Protocol, bool, u8);
+
+static TOOLSETS: Lazy<RwLock<HashMap<ToolsetKey, Vec<Value>>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+
+fn platform_kind(platform: &str) -> u8 {
+    match platform {
+        "win32" | "windows" => 0,
+        "darwin" => 1,
+        "linux" => 2,
+        _ => 3,
+    }
+}
+
 pub fn official_toolset(protocol: Protocol, v1: bool, platform: &str) -> Vec<Value> {
-    official_tool_names(v1)
-        .into_iter()
-        .map(|name| official_tool(protocol, &name, v1, platform))
-        .collect()
+    let key = (protocol, v1, platform_kind(platform));
+    if let Some(cached) = TOOLSETS.read().get(&key) {
+        return cached.clone();
+    }
+    let built: Vec<Value> = official_tool_names_ref(v1)
+        .iter()
+        .map(|name| official_tool(protocol, name, v1, platform))
+        .collect();
+    TOOLSETS.write().insert(key, built.clone());
+    built
 }
 
 fn same_tool_name(left: &str, right: &str) -> bool {
@@ -778,7 +810,10 @@ fn sanitize_tool_history(
     let mut dropped: BTreeSet<String> = BTreeSet::new();
     match protocol {
         Protocol::Anthropic => {
-            let mut messages = array_at(payload, "messages");
+            let mut messages = match payload.remove("messages") {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
             for raw_message in messages.iter_mut() {
                 let Some(message) = raw_message.as_object_mut() else {
                     continue;
@@ -809,83 +844,114 @@ fn sanitize_tool_history(
                     }
                 }
             }
-            let mut kept_messages = Vec::new();
+            let mut kept_messages = Vec::with_capacity(messages.len());
             for raw_message in messages {
-                let Some(message) = raw_message.as_object() else {
-                    kept_messages.push(raw_message);
-                    continue;
-                };
-                let Some(content) = message.get("content").and_then(Value::as_array) else {
-                    kept_messages.push(raw_message);
-                    continue;
-                };
-                let mut kept_content = Vec::new();
-                for raw_block in content {
-                    let Some(block) = raw_block.as_object() else {
-                        kept_content.push(raw_block.clone());
+                let mut message = match raw_message {
+                    Value::Object(message) => message,
+                    other => {
+                        kept_messages.push(other);
                         continue;
-                    };
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("tool_use") => {
-                            let name = block
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            if history_tool_wire_name(name, declared, renames, lane_official)
-                                .is_none()
-                            {
-                                continue;
-                            }
-                        }
-                        Some("tool_result") => {
-                            let id = block
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            if dropped.contains(id) {
-                                continue;
-                            }
-                        }
-                        _ => {}
                     }
-                    kept_content.push(raw_block.clone());
+                };
+                let content = match message.remove("content") {
+                    Some(Value::Array(content)) => content,
+                    Some(other) => {
+                        message.insert("content".into(), other);
+                        kept_messages.push(Value::Object(message));
+                        continue;
+                    }
+                    None => {
+                        kept_messages.push(Value::Object(message));
+                        continue;
+                    }
+                };
+                let mut kept_content = Vec::with_capacity(content.len());
+                for raw_block in content {
+                    match raw_block {
+                        Value::Object(block) => {
+                            match block.get("type").and_then(Value::as_str) {
+                                Some("tool_use") => {
+                                    let name = block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    if history_tool_wire_name(
+                                        name,
+                                        declared,
+                                        renames,
+                                        lane_official,
+                                    )
+                                    .is_none()
+                                    {
+                                        continue;
+                                    }
+                                }
+                                Some("tool_result") => {
+                                    let id = block
+                                        .get("tool_use_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    if dropped.contains(id) {
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            kept_content.push(Value::Object(block));
+                        }
+                        other => kept_content.push(other),
+                    }
                 }
                 if kept_content.is_empty() {
                     continue;
                 }
-                let mut message = message.clone();
                 message.insert("content".into(), Value::Array(kept_content));
                 kept_messages.push(Value::Object(message));
             }
             payload.insert("messages".into(), Value::Array(kept_messages));
         }
         Protocol::Chat => {
-            let messages = array_at(payload, "messages");
+            let messages = match payload.remove("messages") {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
             let mut drop_empty: BTreeMap<usize, bool> = BTreeMap::new();
             let mut updated: Vec<Value> = Vec::with_capacity(messages.len());
-            for (index, raw_message) in messages.iter().enumerate() {
-                let Some(message) = raw_message.as_object() else {
-                    updated.push(raw_message.clone());
-                    continue;
+            for (index, raw_message) in messages.into_iter().enumerate() {
+                let mut message = match raw_message {
+                    Value::Object(message) => message,
+                    other => {
+                        updated.push(other);
+                        continue;
+                    }
                 };
-                let Some(calls) = message.get("tool_calls").and_then(Value::as_array) else {
-                    updated.push(raw_message.clone());
-                    continue;
+                let calls = match message.remove("tool_calls") {
+                    Some(Value::Array(calls)) => calls,
+                    Some(other) => {
+                        message.insert("tool_calls".into(), other);
+                        updated.push(Value::Object(message));
+                        continue;
+                    }
+                    None => {
+                        updated.push(Value::Object(message));
+                        continue;
+                    }
                 };
-                let mut kept_calls = Vec::new();
+                let had_calls = !calls.is_empty();
+                let mut kept_calls = Vec::with_capacity(calls.len());
                 for raw_call in calls {
-                    let Some(call) = raw_call.as_object() else {
+                    let Value::Object(mut call) = raw_call else {
                         continue;
                     };
-                    let function = call.get("function").and_then(Value::as_object);
-                    let name = function
-                        .and_then(|map| map.get("name"))
+                    let name = call
+                        .get("function")
+                        .and_then(Value::as_object)
+                        .and_then(|function| function.get("name"))
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     if let Some(wire) =
                         history_tool_wire_name(name, declared, renames, lane_official)
                     {
-                        let mut call = call.clone();
                         if let Some(function) =
                             call.get_mut("function").and_then(Value::as_object_mut)
                         {
@@ -898,41 +964,44 @@ fn sanitize_tool_history(
                         }
                     }
                 }
-                let mut message = message.clone();
                 if kept_calls.is_empty() {
                     message.remove("tool_calls");
-                    drop_empty.insert(index, !calls.is_empty());
+                    drop_empty.insert(index, had_calls);
                 } else {
                     message.insert("tool_calls".into(), Value::Array(kept_calls));
                 }
                 updated.push(Value::Object(message));
             }
-            let mut kept_messages = Vec::new();
+            let mut kept_messages = Vec::with_capacity(updated.len());
             for (index, raw_message) in updated.into_iter().enumerate() {
-                let Some(message) = raw_message.as_object() else {
-                    kept_messages.push(raw_message);
-                    continue;
-                };
-                if message.get("role").and_then(Value::as_str) == Some("tool") {
-                    let id = message
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if dropped.contains(id) {
-                        continue;
+                match raw_message {
+                    Value::Object(message) => {
+                        if message.get("role").and_then(Value::as_str) == Some("tool") {
+                            let id = message
+                                .get("tool_call_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if dropped.contains(id) {
+                                continue;
+                            }
+                        }
+                        if drop_empty.get(&index).copied().unwrap_or(false)
+                            && !chat_message_has_content(&message)
+                        {
+                            continue;
+                        }
+                        kept_messages.push(Value::Object(message));
                     }
+                    other => kept_messages.push(other),
                 }
-                if drop_empty.get(&index).copied().unwrap_or(false)
-                    && !chat_message_has_content(message)
-                {
-                    continue;
-                }
-                kept_messages.push(raw_message);
             }
             payload.insert("messages".into(), Value::Array(kept_messages));
         }
         Protocol::Responses => {
-            let mut items = array_at(payload, "input");
+            let mut items = match payload.remove("input") {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
             for raw_item in items.iter_mut() {
                 let Some(item) = raw_item.as_object_mut() else {
                     continue;
@@ -961,11 +1030,9 @@ fn sanitize_tool_history(
                     }
                 }
             }
-            let mut kept_items = Vec::new();
-            for raw_item in items {
+            items.retain(|raw_item| {
                 let Some(item) = raw_item.as_object() else {
-                    kept_items.push(raw_item);
-                    continue;
+                    return true;
                 };
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
                 if (kind == "function_call_output" || kind == "custom_tool_call_output")
@@ -975,17 +1042,17 @@ fn sanitize_tool_history(
                             .unwrap_or_default(),
                     )
                 {
-                    continue;
+                    return false;
                 }
                 if kind == "function_call" || kind == "custom_tool_call" {
                     let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
                     if history_tool_wire_name(name, declared, renames, lane_official).is_none() {
-                        continue;
+                        return false;
                     }
                 }
-                kept_items.push(raw_item);
-            }
-            payload.insert("input".into(), Value::Array(kept_items));
+                true
+            });
+            payload.insert("input".into(), Value::Array(items));
         }
         _ => {}
     }
@@ -1126,7 +1193,10 @@ pub fn rename_and_complete_tools(
     }
     let mut renames = ToolRenames::new();
     let mut used = BTreeSet::new();
-    let mut items = array_at(payload, "tools");
+    let mut items = match payload.remove("tools") {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    };
     let mut declared_names: Vec<String> = Vec::new();
     for item in &items {
         if let Some(entry) = item.as_object() {
@@ -1141,28 +1211,32 @@ pub fn rename_and_complete_tools(
         }
     }
     if protocol == Protocol::Chat || protocol == Protocol::Responses {
-        if let Some(legacy) = payload.get("functions").and_then(Value::as_array) {
-            let legacy = legacy.clone();
-            for raw in &legacy {
-                if let Some(entry) = raw.as_object() {
-                    let name = str_at(entry, &["name"]);
-                    if !name.is_empty() {
-                        declared_names.push(name);
+        if payload.get("functions").is_some_and(Value::is_array) {
+            if let Some(Value::Array(legacy)) = payload.remove("functions") {
+                for raw in &legacy {
+                    if let Some(entry) = raw.as_object() {
+                        let name = str_at(entry, &["name"]);
+                        if !name.is_empty() {
+                            declared_names.push(name);
+                        }
                     }
                 }
+                items.extend(convert_legacy_functions(&legacy, protocol));
             }
-            items.extend(convert_legacy_functions(&legacy, protocol));
-            payload.remove("functions");
         }
     }
     let codex_client = declared_names
         .iter()
         .any(|name| same_tool_name(name, "exec_command"));
-    let mut shaped = Vec::with_capacity(items.len() + official_tool_names(v1).len());
+    let official_names = official_tool_names_ref(v1);
+    let mut shaped = Vec::with_capacity(items.len() + official_names.len());
     for item in items {
-        let Some(mut entry) = item.as_object().cloned() else {
-            shaped.push(item);
-            continue;
+        let mut entry = match item {
+            Value::Object(entry) => entry,
+            other => {
+                shaped.push(other);
+                continue;
+            }
         };
         let Some(name) = renamable_tool_name(protocol, &entry) else {
             rename_namespace_tools(protocol, &mut renames, &mut used, &mut entry);
@@ -1194,8 +1268,7 @@ pub fn rename_and_complete_tools(
     }
     shaped.extend(official_toolset(protocol, v1, platform));
     payload.insert("tools".into(), Value::Array(shaped));
-    let official_names = official_tool_names(v1);
-    bind_official_tool_aliases(&mut renames, &declared_names, &official_names, platform);
+    bind_official_tool_aliases(&mut renames, &declared_names, official_names, platform);
     super::tooladapt::bind_exec_command_adapters(&mut renames, platform);
     let mut declared = BTreeMap::new();
     for name in &declared_names {
@@ -1205,7 +1278,7 @@ pub fn rename_and_complete_tools(
         let wire = renames.wire(name).unwrap_or_else(|| name.clone());
         declared.insert(name.clone(), wire);
     }
-    let lane_official = official_tool_name_set(v1);
+    let lane_official = official_tool_name_set_ref(v1);
     sanitize_tool_history(payload, protocol, &declared, &renames, &lane_official);
     rewrite_tool_references(payload, protocol, &renames);
     Some(renames)
@@ -1248,11 +1321,27 @@ pub fn shape_request(
             custom,
         };
     };
-    object.insert("stream".into(), Value::Bool(true));
-    let reshaped = rename_and_complete_tools(object, protocol, v1, platform);
-    if let Some(reshaped) = reshaped {
+    if let Some(reshaped) = shape_payload_in_place(object, protocol, v1, platform) {
         renames = reshaped;
     }
+    ShapedRequest {
+        payload,
+        renames,
+        shaped: true,
+        custom,
+    }
+}
+
+/// Shapes an already-owned request object without cloning the payload again.
+/// Returns the renames when this protocol supports shaping.
+pub fn shape_payload_in_place(
+    object: &mut Map<String, Value>,
+    protocol: Protocol,
+    v1: bool,
+    platform: &str,
+) -> Option<ToolRenames> {
+    object.insert("stream".into(), Value::Bool(true));
+    let reshaped = rename_and_complete_tools(object, protocol, v1, platform);
     if protocol == Protocol::Responses {
         object.insert("store".into(), Value::Bool(false));
     }
@@ -1276,12 +1365,7 @@ pub fn shape_request(
             );
         }
     }
-    ShapedRequest {
-        payload,
-        renames,
-        shaped: true,
-        custom,
-    }
+    reshaped
 }
 
 pub fn needs_shaping(protocol: Protocol, payload: &Value, free_tier: bool) -> bool {
@@ -1435,5 +1519,105 @@ mod tests {
             .get("cmd")
             .and_then(Value::as_str)
             .is_some_and(|cmd| cmd.contains("execute is not available")));
+    }
+
+    #[test]
+    fn in_place_shaping_matches_shape_request() {
+        let inputs = [
+            (
+                Protocol::Responses,
+                json!({
+                    "model": "test-model",
+                    "tools": [exec_command_tool(), apply_patch_tool()],
+                    "input": [
+                        {"type": "function_call", "name": "read", "call_id": "c1"},
+                        {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+                    ]
+                }),
+            ),
+            (
+                Protocol::Chat,
+                json!({
+                    "model": "test-model",
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"cmd": {"type": "string"}}
+                            }
+                        }
+                    }],
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+            (
+                Protocol::Anthropic,
+                json!({
+                    "model": "test-model",
+                    "tools": [{
+                        "name": "exec_command",
+                        "input_schema": {"type": "object", "properties": {}}
+                    }],
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+        ];
+        for (protocol, input) in inputs {
+            let expected = shape_request(&input, protocol, false, true, "linux");
+            let mut map = input.as_object().expect("object payload").clone();
+            let renames =
+                shape_payload_in_place(&mut map, protocol, false, "linux").expect("shaped");
+            assert_eq!(Value::Object(map), expected.payload);
+            for official in ["read", "write", "edit", "patch", "shell"] {
+                assert_eq!(
+                    renames.official(official),
+                    expected.renames.official(official),
+                    "{protocol:?}: {official}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn namespace_exec_command_binds_official_tools() {
+        let (_payload, renames) = shape(json!([{
+            "type": "namespace",
+            "name": "functions",
+            "tools": [{
+                "type": "function",
+                "name": "exec_command",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cmd": {"type": "string"}}
+                }
+            }]
+        }]));
+        assert_eq!(renames.official("read").as_deref(), Some("exec_command"));
+        assert_eq!(
+            renames.namespace("exec_command").as_deref(),
+            Some("functions")
+        );
+        let read = transform(&renames, "read", json!({"path": "notes.txt"}));
+        assert!(read.get("cmd").and_then(Value::as_str).is_some());
+    }
+
+    #[test]
+    fn official_toolset_is_stable_across_calls() {
+        let first = official_toolset(Protocol::Responses, false, "linux");
+        let second = official_toolset(Protocol::Responses, false, "linux");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), V2_ORDER.len());
+        let windows = official_toolset(Protocol::Responses, false, "windows");
+        let linux_shell = first
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("shell"))
+            .expect("shell tool");
+        let windows_shell = windows
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("shell"))
+            .expect("shell tool");
+        assert_ne!(linux_shell, windows_shell);
     }
 }

@@ -1024,6 +1024,9 @@ fn glob_to_shell_command(raw: &str) -> anyhow::Result<String> {
     if root.is_empty() {
         root = ".".to_string();
     }
+    while root.len() > 1 && root.ends_with('/') {
+        root.pop();
+    }
     let mut limit = int_argument(&arguments, "limit");
     if limit <= 0 {
         limit = 100;
@@ -1037,19 +1040,18 @@ fn glob_to_shell_command(raw: &str) -> anyhow::Result<String> {
         );
         return exec_command_arguments(&command, "");
     }
-    let mut prefix = format!("{root}/");
-    if root == "." || root == "./" {
-        prefix.clear();
-        root = ".".to_string();
-    }
+    let (prefix, strip) = if root == "." {
+        (String::new(), 2)
+    } else if root == "/" {
+        ("/".to_string(), 1)
+    } else {
+        (format!("{root}/"), root.chars().count() + 1)
+    };
     let mut command = format!("find {} -type f", sh_quote(&root));
     if !bool_argument(&arguments, "hidden") {
         command.push_str(" -not -path '*/.*'");
     }
-    command.push_str(&format!(
-        " 2>/dev/null | cut -c {}-",
-        root.chars().count() + 2
-    ));
+    command.push_str(&format!(" 2>/dev/null | cut -c {}-", strip + 1));
     command.push_str(&format!(
         " | grep -E {}",
         sh_quote(&posix_glob_regexp(&pattern))
@@ -1144,6 +1146,10 @@ fn grep_to_shell_command(raw: &str) -> anyhow::Result<String> {
     if bool_argument(&arguments, "literal") {
         command.push_str(" -F");
     }
+    let include = string_argument(&arguments, "include");
+    if !include.is_empty() {
+        command.push_str(&format!(" --include {}", sh_quote(&include)));
+    }
     command.push_str(&format!(" -- {} {}", sh_quote(&pattern), sh_quote(&root)));
     command.push_str(&format!(" 2>/dev/null | head -n {limit}"));
     exec_command_arguments(&command, "")
@@ -1158,6 +1164,9 @@ fn webfetch_to_shell_command(raw: &str) -> anyhow::Result<String> {
     let mut timeout = int_argument(&arguments, "timeout");
     if timeout <= 0 {
         timeout = 30;
+    }
+    if timeout > 120 {
+        timeout = 120;
     }
     exec_command_arguments(
         &format!("curl -sSL --max-time {} {}", timeout, sh_quote(&target)),
@@ -1178,4 +1187,316 @@ fn unavailable_command(official: &str, reason: &str) -> anyhow::Result<String> {
         "opencode2api: {official} is not available on this client ({reason}); continue without it."
     );
     message_transform("", &message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::tools::ToolRenames;
+
+    fn codex_renames() -> ToolRenames {
+        let mut renames = ToolRenames::new();
+        renames.add("exec_command", "wire_exec");
+        renames.add("apply_patch", "wire_patch");
+        renames.mark_custom("apply_patch");
+        for official in [
+            "read",
+            "write",
+            "edit",
+            "glob",
+            "grep",
+            "webfetch",
+            "websearch",
+            "skill",
+            "shell",
+            "bash",
+            "execute",
+            "question",
+            "todowrite",
+            "subagent",
+            "task",
+        ] {
+            renames.bind_official(official, "exec_command");
+        }
+        renames.bind_official("patch", "apply_patch");
+        renames
+    }
+
+    fn transform_json(renames: &ToolRenames, official: &str, arguments: Value) -> Value {
+        let transform = renames
+            .argument_transform(official)
+            .unwrap_or_else(|| panic!("{official} has an argument transform"));
+        let output = transform(&arguments.to_string()).expect("arguments are rewritten");
+        serde_json::from_str(&output).expect("rewritten arguments are JSON")
+    }
+
+    fn command_for(renames: &ToolRenames, official: &str, arguments: Value) -> String {
+        transform_json(renames, official, arguments)
+            .get("cmd")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn binds_file_adapters_for_each_platform() {
+        for (platform, expected) in [
+            ("windows", "Get-Content"),
+            ("win32", "Get-ChildItem"),
+            ("linux", "if [ -d "),
+            ("darwin", "if [ -d "),
+            ("", "if [ -d "),
+        ] {
+            let mut renames = codex_renames();
+            bind_exec_command_adapters(&mut renames, platform);
+            for official in [
+                "read",
+                "write",
+                "edit",
+                "glob",
+                "grep",
+                "webfetch",
+                "websearch",
+                "skill",
+            ] {
+                assert!(
+                    renames.argument_transform(official).is_some(),
+                    "{platform}: {official} is unbound"
+                );
+            }
+            let command = command_for(
+                &renames,
+                "read",
+                json!({"path": "notes.txt", "offset": 3, "limit": 2}),
+            );
+            if platform.starts_with("win") {
+                assert!(command.contains("Get-Content"), "{platform}: {command}");
+            } else {
+                assert!(command.contains(expected), "{platform}: {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn patch_binds_to_custom_apply_patch_and_exec_fallback() {
+        let mut custom = codex_renames();
+        bind_exec_command_adapters(&mut custom, "linux");
+        let rewritten = transform_json(
+            &custom,
+            "patch",
+            json!({"patchText": "*** Begin Patch\n*** End Patch"}),
+        );
+        assert_eq!(
+            rewritten.get("input").and_then(Value::as_str),
+            Some("*** Begin Patch\n*** End Patch")
+        );
+
+        let mut exec = ToolRenames::new();
+        exec.add("exec_command", "wire_exec");
+        for official in [
+            "read",
+            "write",
+            "edit",
+            "glob",
+            "grep",
+            "webfetch",
+            "websearch",
+            "skill",
+        ] {
+            exec.bind_official(official, "exec_command");
+        }
+        exec.bind_official("patch", "exec_command");
+        bind_exec_command_adapters(&mut exec, "linux");
+        let command = command_for(
+            &exec,
+            "patch",
+            json!({"patchText": "PATCH_EOF\n*** End Patch"}),
+        );
+        assert!(command.starts_with("apply_patch <<'PATCH_EOF_EOF'\n"));
+        assert!(command.ends_with("\nPATCH_EOF_EOF\n"));
+    }
+
+    #[test]
+    fn native_patch_tools_encode_write_and_edit() {
+        let mut renames = ToolRenames::new();
+        renames.add("apply_patch", "wire_patch");
+        renames.mark_custom("apply_patch");
+        renames.bind_official("write", "apply_patch");
+        renames.bind_official("edit", "apply_patch");
+        bind_exec_command_adapters(&mut renames, "linux");
+
+        let write = transform_json(
+            &renames,
+            "write",
+            json!({"path": "notes.txt", "content": "hello\nworld\n"}),
+        );
+        assert_eq!(
+            write.get("input").and_then(Value::as_str),
+            Some("*** Begin Patch\n*** Add File: notes.txt\n+hello\n+world\n*** End Patch\n")
+        );
+        let edit = transform_json(
+            &renames,
+            "edit",
+            json!({"filePath": "notes.txt", "oldString": "a\nb", "newString": "a\nc"}),
+        );
+        assert_eq!(
+            edit.get("input").and_then(Value::as_str),
+            Some(
+                "*** Begin Patch\n*** Update File: notes.txt\n@@\n-a\n-b\n+a\n+c\n*** End Patch\n"
+            )
+        );
+    }
+
+    #[test]
+    fn posix_glob_normalizes_roots_and_strips_prefix() {
+        let mut renames = codex_renames();
+        bind_exec_command_adapters(&mut renames, "linux");
+        let command = command_for(
+            &renames,
+            "glob",
+            json!({"pattern": "*.rs", "path": "internal/"}),
+        );
+        for want in [
+            "find 'internal' -type f",
+            "cut -c 10-",
+            "grep -E '^[^/]*\\.rs$'",
+            "awk -v p='internal/' '{print p $0}'",
+            "head -n 100",
+        ] {
+            assert!(command.contains(want), "missing {want}: {command}");
+        }
+        let root = command_for(&renames, "glob", json!({"pattern": "*.rs", "path": "/"}));
+        assert!(root.contains("find '/' -type f"), "{root}");
+        assert!(root.contains("cut -c 2-"), "{root}");
+        let current = command_for(&renames, "glob", json!({"pattern": "*.rs"}));
+        assert!(current.contains("find '.' -type f"), "{current}");
+        assert!(current.contains("cut -c 3-"), "{current}");
+        assert!(!current.contains("awk"), "{current}");
+    }
+
+    #[test]
+    fn posix_grep_forwards_include() {
+        let mut renames = codex_renames();
+        bind_exec_command_adapters(&mut renames, "linux");
+        let command = command_for(
+            &renames,
+            "grep",
+            json!({"pattern": "needle", "path": "src", "include": "*.rs"}),
+        );
+        assert!(command.contains("grep -rn"), "{command}");
+        assert!(command.contains("-i"), "{command}");
+        assert!(command.contains("--include '*.rs'"), "{command}");
+        assert!(command.contains("-- 'needle' 'src'"), "{command}");
+        let plain = command_for(
+            &renames,
+            "grep",
+            json!({"pattern": "needle", "path": "src", "literal": true}),
+        );
+        assert!(!plain.contains("--include"), "{plain}");
+        assert!(plain.contains("-F"), "{plain}");
+    }
+
+    #[test]
+    fn posix_webfetch_defaults_and_clamps_timeout() {
+        let mut renames = codex_renames();
+        bind_exec_command_adapters(&mut renames, "linux");
+        let default = command_for(&renames, "webfetch", json!({"url": "https://example.com"}));
+        assert!(default.contains("--max-time 30"), "{default}");
+        let clamped = command_for(
+            &renames,
+            "webfetch",
+            json!({"url": "https://example.com", "timeout": 600}),
+        );
+        assert!(clamped.contains("--max-time 120"), "{clamped}");
+        let explicit = command_for(
+            &renames,
+            "webfetch",
+            json!({"url": "https://example.com", "timeout": 5}),
+        );
+        assert!(explicit.contains("--max-time 5"), "{explicit}");
+    }
+
+    #[test]
+    fn posix_glob_regexp_translation() {
+        for (pattern, want) in [
+            ("*.go", "^[^/]*\\.go$"),
+            ("**/*.go", "^(.*/)?[^/]*\\.go$"),
+            ("src/**/x?.txt", "^src/(.*/)?x[^/]\\.txt$"),
+            ("*.{go,md}", "^[^/]*\\.(go|md)$"),
+            ("a.b+c", "^a\\.b\\+c$"),
+        ] {
+            assert_eq!(posix_glob_regexp(pattern), want, "pattern {pattern}");
+        }
+    }
+
+    #[test]
+    fn adapters_keep_argument_mappings_and_never_allocate_a_pty() {
+        let mut renames = codex_renames();
+        bind_exec_command_adapters(&mut renames, "linux");
+        let question = transform_json(
+            &renames,
+            "question",
+            json!({"questions": [{"header": "Mode", "question": "Pick", "multiple": true, "options": [{"label": "A"}]}]}),
+        );
+        let entry = &question["questions"][0];
+        assert_eq!(entry["id"], "mode");
+        assert!(entry.get("multiple").is_none());
+        assert!(entry.get("options").is_some());
+
+        let todo = transform_json(
+            &renames,
+            "todowrite",
+            json!({"todos": [
+                {"content": "a", "status": "in_progress"},
+                {"content": "b", "status": "cancelled"},
+                {"content": "c", "status": "weird"}
+            ]}),
+        );
+        assert_eq!(
+            todo,
+            json!({"plan": [{"step": "a", "status": "in_progress"}, {"step": "c", "status": "pending"}]})
+        );
+
+        let subagent = transform_json(
+            &renames,
+            "subagent",
+            json!({"prompt": "find it", "description": "ignored"}),
+        );
+        assert_eq!(subagent, json!({"message": "find it"}));
+
+        let shell = transform_json(
+            &renames,
+            "shell",
+            json!({"command": "echo hi", "workdir": "/tmp"}),
+        );
+        assert_eq!(shell, json!({"cmd": "echo hi", "workdir": "/tmp"}));
+
+        for (official, arguments) in [
+            ("read", json!({"path": "note.md"})),
+            ("write", json!({"path": "new.txt", "content": "a\nb\n"})),
+            (
+                "edit",
+                json!({"path": "note.md", "oldString": "a", "newString": "b"}),
+            ),
+            ("glob", json!({"pattern": "**/*.md", "path": "."})),
+            ("grep", json!({"pattern": "alpha", "path": "."})),
+            ("webfetch", json!({"url": "https://example.com"})),
+            ("execute", json!({})),
+            ("skill", json!({"id": "commit"})),
+            ("websearch", json!({"query": "test"})),
+        ] {
+            let output = transform_json(&renames, official, arguments);
+            assert!(output.get("tty").is_none(), "{official}: {output}");
+            assert!(output.get("session_id").is_none(), "{official}: {output}");
+            assert!(
+                !output
+                    .get("cmd")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty(),
+                "{official}: {output}"
+            );
+        }
+    }
 }

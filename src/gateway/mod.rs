@@ -1624,17 +1624,7 @@ fn shape_free_tier_body(
     let mut renames = None;
     if !title_request {
         let platform = environment.map(|env| env.platform.as_str()).unwrap_or("");
-        let shaped = toolshape::shape_request(
-            &Value::Object(payload.clone()),
-            protocol,
-            v1,
-            true,
-            platform,
-        );
-        if let Some(object) = shaped.payload.as_object() {
-            *payload = object.clone();
-        }
-        renames = Some(shaped.renames);
+        renames = toolshape::shape_payload_in_place(payload, protocol, v1, platform);
     }
     if !v1
         && protocol == Protocol::Chat

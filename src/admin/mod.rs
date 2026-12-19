@@ -1219,15 +1219,22 @@ async fn manual_model(
         return response;
     }
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let group = request
-        .get("group")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let model = request
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    match server.manager.select_rotation(group, model) {
+    if model.is_empty() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "model is required"}),
+            "",
+        );
+    }
+    let manual = request
+        .get("manual")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match server.manager.set_manual_model(model, manual) {
         Ok(()) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
         Err(error) => json_response(
             StatusCode::BAD_REQUEST,

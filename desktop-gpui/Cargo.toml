@@ -6,7 +6,8 @@ publish = false
 description = "Native GPUI desktop shell for OpenCode2API"
 
 [dependencies]
-gpui-kit = "0.13"
+gpui-kit = "1.0.0"
+serde_json = "1"
 
 [profile.release]
 lto = "thin"

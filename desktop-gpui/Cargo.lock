@@ -4722,7 +4722,7 @@ dependencies = [
 
 [[package]]
 name = "opencode2api-desktop-gpui"
-version = "0.1.0"
+version = "0.1.0-pre"
 dependencies = [
  "gpui-kit",
  "serde_json",

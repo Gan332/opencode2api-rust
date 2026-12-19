@@ -1,6 +1,6 @@
 [package]
 name = "opencode2api-desktop-gpui"
-version = "0.1.0"
+version = "0.1.0-pre"
 edition = "2024"
 publish = false
 description = "Native GPUI desktop shell for OpenCode2API"

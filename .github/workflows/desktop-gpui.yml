@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: desktop-gpui-${{ github.workflow }}-${{ github.ref }}
@@ -22,6 +22,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  DESKTOP_RELEASE_TAG: v0.1.0-pre
 
 jobs:
   build:
@@ -55,6 +56,21 @@ jobs:
         run: cargo build --release --locked
       - uses: actions/upload-artifact@v4
         with:
-          name: opencode2api-desktop-gpui-linux-x86_64
+          name: opencode2api-desktop-gpui-${{ env.DESKTOP_RELEASE_TAG }}-linux-x86_64
           path: desktop-gpui/target/release/opencode2api-desktop-gpui
           if-no-files-found: error
+      - name: Package prerelease binary
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p ../dist
+          cp target/release/opencode2api-desktop-gpui \
+            "../dist/opencode2api-desktop-gpui-${DESKTOP_RELEASE_TAG}-linux-x86_64"
+      - name: Publish prerelease
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.DESKTOP_RELEASE_TAG }}
+          name: Desktop GPUI ${{ env.DESKTOP_RELEASE_TAG }}
+          prerelease: true
+          files: dist/opencode2api-desktop-gpui-${{ env.DESKTOP_RELEASE_TAG }}-linux-x86_64
+          fail_on_unmatched_files: true

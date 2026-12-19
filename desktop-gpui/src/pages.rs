@@ -13,11 +13,13 @@ impl DesktopApp {
     fn overview_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let Some(data) = self.overview.as_ref() else {
-            let empty = vec![Label::new("暂无数据，点击右上角“刷新”。")
-                .id("ov-empty-label")
-                .text_size(px(13.))
-                .text_color(p.muted_fg)
-                .into_any_element()];
+            let empty = vec![
+                Label::new("暂无数据，点击右上角“刷新”。")
+                    .id("ov-empty-label")
+                    .text_size(px(13.))
+                    .text_color(p.muted_fg)
+                    .into_any_element(),
+            ];
             return v_flex()
                 .id("page-overview")
                 .w_full()
@@ -158,7 +160,9 @@ impl DesktopApp {
             .and_then(|c| c.get("cache_source"))
             .and_then(Value::as_str)
             .unwrap_or("—");
-        let updated_at = catalog.map(|c| time_at(c, "updated_at")).unwrap_or_default();
+        let updated_at = catalog
+            .map(|c| time_at(c, "updated_at"))
+            .unwrap_or_default();
         let keys = resources
             .and_then(|r| r.get("keys"))
             .and_then(Value::as_array)
@@ -195,7 +199,11 @@ impl DesktopApp {
                     pill(
                         p,
                         "ov-cat-state",
-                        if stale { "缓存目录" } else { "目录就绪" },
+                        if stale {
+                            "缓存目录"
+                        } else {
+                            "目录就绪"
+                        },
                         if stale { p.warning } else { p.success },
                     ),
                 ])
@@ -373,7 +381,11 @@ impl DesktopApp {
             "ov-usage-split",
             p,
             "输入 / 输出",
-            &format!("{} / {}", format_int(tokens_input), format_int(tokens_output)),
+            &format!(
+                "{} / {}",
+                format_int(tokens_input),
+                format_int(tokens_output)
+            ),
         ));
         usage_children.push(info_row(
             "ov-usage-cache",
@@ -621,7 +633,11 @@ impl DesktopApp {
         ));
 
         let mut debug_children: Vec<AnyElement> = Vec::new();
-        let protocols = [("chat", "Chat"), ("responses", "Responses"), ("anthropic", "Anthropic")];
+        let protocols = [
+            ("chat", "Chat"),
+            ("responses", "Responses"),
+            ("anthropic", "Anthropic"),
+        ];
         let mut proto_buttons: Vec<AnyElement> = Vec::new();
         for (value, label) in protocols {
             let mut button = Button::new(format!("diag-proto-{value}"))
@@ -870,12 +886,14 @@ impl DesktopApp {
                         "info" => p.success,
                         _ => p.muted_fg,
                     };
-                    let mut message_lines: Vec<AnyElement> = vec![Label::new(truncate_text(&message, 400))
-                        .id(format!("diag-log-msg-{idx}"))
-                        .flex_1()
-                        .text_size(px(12.))
-                        .text_color(p.fg)
-                        .into_any_element()];
+                    let mut message_lines: Vec<AnyElement> = vec![
+                        Label::new(truncate_text(&message, 400))
+                            .id(format!("diag-log-msg-{idx}"))
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(p.fg)
+                            .into_any_element(),
+                    ];
                     if !fields_text.is_empty() {
                         message_lines.push(
                             Label::new(truncate_text(&fields_text, 240))
@@ -902,7 +920,11 @@ impl DesktopApp {
                         .child(pill(
                             p,
                             &format!("diag-log-level-{idx}"),
-                            if level.is_empty() { "log" } else { level.as_str() },
+                            if level.is_empty() {
+                                "log"
+                            } else {
+                                level.as_str()
+                            },
                             color,
                         ))
                         .child(
@@ -949,11 +971,13 @@ impl DesktopApp {
     fn access_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let Some(config) = self.config_data.as_ref() else {
-            let empty = vec![Label::new("加载配置后显示访问地址与调用示例。")
-                .id("access-empty-label")
-                .text_size(px(13.))
-                .text_color(p.muted_fg)
-                .into_any_element()];
+            let empty = vec![
+                Label::new("加载配置后显示访问地址与调用示例。")
+                    .id("access-empty-label")
+                    .text_size(px(13.))
+                    .text_color(p.muted_fg)
+                    .into_any_element(),
+            ];
             return v_flex()
                 .id("page-access")
                 .w_full()
@@ -995,7 +1019,11 @@ impl DesktopApp {
                 &format!(
                     "{} · {}",
                     webui_url,
-                    if webui_enabled { "已启用" } else { "已禁用" }
+                    if webui_enabled {
+                        "已启用"
+                    } else {
+                        "已禁用"
+                    }
                 ),
             ),
             info_row(
@@ -1216,7 +1244,9 @@ impl DesktopApp {
                             .primary()
                             .compact()
                             .label("保存名称")
-                            .on_click(cx.listener(|this, _, window, cx| this.save_rename(window, cx)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_rename(window, cx)),
+                            )
                             .into_any_element(),
                         Button::new("keys-rename-cancel")
                             .ghost()
@@ -1230,15 +1260,23 @@ impl DesktopApp {
                     ])
                     .into_any_element(),
             ];
-            blocks.push(card(p, "keys-rename", "重命名 API Key", None, rename_children));
+            blocks.push(card(
+                p,
+                "keys-rename",
+                "重命名 API Key",
+                None,
+                rename_children,
+            ));
         }
 
         let list_children: Vec<AnyElement> = match self.keys.as_ref() {
-            None => vec![Label::new("加载 API Keys 后显示。")
-                .id("keys-empty-label")
-                .text_size(px(13.))
-                .text_color(p.muted_fg)
-                .into_any_element()],
+            None => vec![
+                Label::new("加载 API Keys 后显示。")
+                    .id("keys-empty-label")
+                    .text_size(px(13.))
+                    .text_color(p.muted_fg)
+                    .into_any_element(),
+            ],
             Some(value) => {
                 let mut rows: Vec<AnyElement> = Vec::new();
                 if let Some(items) = value.get("keys").and_then(Value::as_array) {
@@ -1466,11 +1504,13 @@ impl DesktopApp {
                     "quotas-accounts-empty",
                     "Go 套餐额度",
                     None,
-                    vec![Label::new("尚未配置 Go Key 或 Go OAuth；请在配置中心或账户页添加。")
-                        .id("quotas-no-accounts")
-                        .text_size(px(13.))
-                        .text_color(p.muted_fg)
-                        .into_any_element()],
+                    vec![
+                        Label::new("尚未配置 Go Key 或 Go OAuth；请在配置中心或账户页添加。")
+                            .id("quotas-no-accounts")
+                            .text_size(px(13.))
+                            .text_color(p.muted_fg)
+                            .into_any_element(),
+                    ],
                 ));
             } else {
                 for (idx, account) in accounts.iter().enumerate() {
@@ -1494,7 +1534,11 @@ impl DesktopApp {
                             .child(pill(
                                 p,
                                 &format!("quota-acc-status-{idx}"),
-                                if status.is_empty() { "未知" } else { status.as_str() },
+                                if status.is_empty() {
+                                    "未知"
+                                } else {
+                                    status.as_str()
+                                },
                                 status_color,
                             ))
                             .child(
@@ -1762,7 +1806,11 @@ impl DesktopApp {
                         Button::new(format!("avail-manual-{idx}"))
                             .compact()
                             .ghost()
-                            .label(if manual { "切回自动" } else { "切为手动" })
+                            .label(if manual {
+                                "切回自动"
+                            } else {
+                                "切为手动"
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_model_manual(&manual_clone, !manual, cx)
                             })),
@@ -1807,11 +1855,13 @@ impl DesktopApp {
                     "rotation-warning",
                     "轮转状态未持久化",
                     None,
-                    vec![Label::new(persistence_error)
-                        .id("rotation-warning-text")
-                        .text_size(px(12.))
-                        .text_color(p.danger)
-                        .into_any_element()],
+                    vec![
+                        Label::new(persistence_error)
+                            .id("rotation-warning-text")
+                            .text_size(px(12.))
+                            .text_color(p.danger)
+                            .into_any_element(),
+                    ],
                 ));
             }
             let groups = snapshot
@@ -1864,8 +1914,7 @@ impl DesktopApp {
                         continue;
                     };
                     let is_current = model == current;
-                    let unavailable =
-                        available.get(model).and_then(Value::as_bool) == Some(false);
+                    let unavailable = available.get(model).and_then(Value::as_bool) == Some(false);
                     let paused_until = paused.get(model).map(time_value).unwrap_or_default();
                     let state_text = if !paused_until.is_empty() {
                         format!("暂停至 {}", short_time(&paused_until))
@@ -2005,20 +2054,24 @@ impl DesktopApp {
                 "rotation-empty-card",
                 "模型轮转",
                 None,
-                vec![Label::new("加载轮转状态后显示。")
-                    .id("rotation-loading")
-                    .text_size(px(13.))
-                    .text_color(p.muted_fg)
-                    .into_any_element()],
+                vec![
+                    Label::new("加载轮转状态后显示。")
+                        .id("rotation-loading")
+                        .text_size(px(13.))
+                        .text_color(p.muted_fg)
+                        .into_any_element(),
+                ],
             ));
         }
 
         let json_children = vec![
-            Label::new("直接编辑轮转配置（PUT /api/rotation 只接受 sota、sweet、first_output_seconds）。")
-                .id("rotation-editor-note")
-                .text_size(px(12.))
-                .text_color(p.muted_fg)
-                .into_any_element(),
+            Label::new(
+                "直接编辑轮转配置（PUT /api/rotation 只接受 sota、sweet、first_output_seconds）。",
+            )
+            .id("rotation-editor-note")
+            .text_size(px(12.))
+            .text_color(p.muted_fg)
+            .into_any_element(),
             Textarea::new(&self.rotation_text)
                 .h(px(240.))
                 .w_full()
@@ -2067,7 +2120,10 @@ impl DesktopApp {
             let webui_listen = nonempty(&text_at(config, "effective.webui_listen"), "—");
             children.push(info_row("config-listen", p, "生效监听", &listen));
             children.push(info_row("config-webui", p, "管理监听", &webui_listen));
-            if let Some(fields) = config.get("restart_required_fields").and_then(Value::as_array) {
+            if let Some(fields) = config
+                .get("restart_required_fields")
+                .and_then(Value::as_array)
+            {
                 if !fields.is_empty() {
                     let names = fields
                         .iter()
@@ -2371,10 +2427,12 @@ impl DesktopApp {
             Button::new(format!("oauth-{provider}-start"))
                 .primary()
                 .compact()
-                .label(if connected { "重新登录" } else { "开始 OAuth 登录" })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.oauth_start(&start_provider, cx)
-                }))
+                .label(if connected {
+                    "重新登录"
+                } else {
+                    "开始 OAuth 登录"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.oauth_start(&start_provider, cx)))
                 .into_any_element(),
         );
         buttons.push(
@@ -2392,7 +2450,11 @@ impl DesktopApp {
             let disconnect_provider = provider.to_string();
             let mut disconnect_button = Button::new(format!("oauth-{provider}-disconnect"))
                 .compact()
-                .label(if confirming { "确认断开" } else { "断开连接" });
+                .label(if confirming {
+                    "确认断开"
+                } else {
+                    "断开连接"
+                });
             disconnect_button = if confirming {
                 disconnect_button.danger()
             } else {
@@ -2420,10 +2482,7 @@ impl DesktopApp {
                         .label("打开授权页")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !open_in_browser(&open_uri) {
-                                this.set_notice(
-                                    "无法自动打开浏览器，请复制授权链接手动打开",
-                                    true,
-                                );
+                                this.set_notice("无法自动打开浏览器，请复制授权链接手动打开", true);
                                 cx.notify();
                             }
                         }))
@@ -2447,9 +2506,9 @@ impl DesktopApp {
                     .primary()
                     .compact()
                     .label("检查授权结果")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.oauth_poll(&poll_provider, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.oauth_poll(&poll_provider, cx)),
+                    )
                     .into_any_element(),
             );
             let cancel_provider = provider.to_string();
@@ -2458,9 +2517,9 @@ impl DesktopApp {
                     .ghost()
                     .compact()
                     .label("取消本次登录")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.oauth_cancel(&cancel_provider, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.oauth_cancel(&cancel_provider, cx)),
+                    )
                     .into_any_element(),
             );
         }

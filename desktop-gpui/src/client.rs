@@ -87,7 +87,11 @@ struct Target {
 }
 
 impl ApiClient {
-    pub fn new(base: impl Into<String>, cookie: impl Into<String>, csrf: impl Into<String>) -> Self {
+    pub fn new(
+        base: impl Into<String>,
+        cookie: impl Into<String>,
+        csrf: impl Into<String>,
+    ) -> Self {
         Self {
             base: base.into(),
             cookie: cookie.into(),

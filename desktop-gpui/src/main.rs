@@ -9,12 +9,12 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 mod client;
 mod pages;
 
-use client::{normalize_base, ApiClient, ApiError};
+use client::{ApiClient, ApiError, normalize_base};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -565,13 +565,14 @@ struct DesktopApp {
 
 impl DesktopApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let base_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("http://127.0.0.1:8081")
+        let base_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8081"));
+        let username_input = cx.new(|cx| InputState::new(window, cx).placeholder("admin"));
+        let password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("请输入密码")
+                .masked(true)
         });
-        let username_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("admin"));
-        let password_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("请输入密码").masked(true));
         let config_text = cx.new(|cx| TextareaState::new(window, cx).default_value(""));
         let rotation_text = cx.new(|cx| TextareaState::new(window, cx).default_value(""));
         let key_name_input =
@@ -583,9 +584,8 @@ impl DesktopApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的密钥名称"));
         let debug_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("选择或输入模型 ID"));
-        let debug_prompt_input = cx.new(|cx| {
-            TextareaState::new(window, cx).default_value("用一句话说明这个模型的能力。")
-        });
+        let debug_prompt_input = cx
+            .new(|cx| TextareaState::new(window, cx).default_value("用一句话说明这个模型的能力。"));
         let log_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索日志内容或字段"));
         let account_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("admin"));
@@ -1091,7 +1091,11 @@ impl DesktopApp {
                 self.set_notice(
                     format!(
                         "已将 {model} 切换为{}",
-                        if manual { "手动控制" } else { "自动探测" }
+                        if manual {
+                            "手动控制"
+                        } else {
+                            "自动探测"
+                        }
                     ),
                     false,
                 );
@@ -1165,7 +1169,10 @@ impl DesktopApp {
         };
         if !valid_group("sota")
             || !valid_group("sweet")
-            || object.get("first_output_seconds").and_then(Value::as_i64).is_none()
+            || object
+                .get("first_output_seconds")
+                .and_then(Value::as_i64)
+                .is_none()
         {
             self.set_notice(
                 "轮转配置需要 sota、sweet（含 alias 与 order）和 first_output_seconds",
@@ -1223,9 +1230,8 @@ impl DesktopApp {
                 let username = text_at(&value, "webui.username");
                 let current = self.account_user_input.read(cx).value().trim().to_string();
                 if current.is_empty() && !username.is_empty() {
-                    self.account_user_input.update(cx, |state, cx| {
-                        state.set_value(username, window, cx)
-                    });
+                    self.account_user_input
+                        .update(cx, |state, cx| state.set_value(username, window, cx));
                 }
                 self.config_data = Some(value);
             }
@@ -1494,9 +1500,7 @@ impl DesktopApp {
                 .compact()
                 .label(page.label())
                 .w_full()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.navigate(page, window, cx)
-                }));
+                .on_click(cx.listener(move |this, _, window, cx| this.navigate(page, window, cx)));
             if self.page == page {
                 button = button.primary();
             } else {

@@ -1198,6 +1198,9 @@ mod tests {
         let mut renames = ToolRenames::new();
         renames.add("exec_command", "wire_exec");
         renames.add("apply_patch", "wire_patch");
+        renames.add("request_user_input", "wire_question");
+        renames.add("update_plan", "wire_plan");
+        renames.add("spawn_agent", "wire_spawn");
         renames.mark_custom("apply_patch");
         for official in [
             "read",
@@ -1211,13 +1214,13 @@ mod tests {
             "shell",
             "bash",
             "execute",
-            "question",
-            "todowrite",
-            "subagent",
-            "task",
         ] {
             renames.bind_official(official, "exec_command");
         }
+        renames.bind_official("question", "request_user_input");
+        renames.bind_official("todowrite", "update_plan");
+        renames.bind_official("subagent", "spawn_agent");
+        renames.bind_official("task", "spawn_agent");
         renames.bind_official("patch", "apply_patch");
         renames
     }
@@ -1440,8 +1443,9 @@ mod tests {
         );
         let entry = &question["questions"][0];
         assert_eq!(entry["id"], "mode");
-        assert!(entry.get("multiple").is_none());
-        assert!(entry.get("options").is_some());
+        let entry_object = entry.as_object().expect("question entry is an object");
+        assert!(!entry_object.contains_key("multiple"));
+        assert!(entry_object.contains_key("options"));
 
         let todo = transform_json(
             &renames,
@@ -1486,8 +1490,12 @@ mod tests {
             ("websearch", json!({"query": "test"})),
         ] {
             let output = transform_json(&renames, official, arguments);
-            assert!(output.get("tty").is_none(), "{official}: {output}");
-            assert!(output.get("session_id").is_none(), "{official}: {output}");
+            let output_object = output.as_object().expect("adapter output is an object");
+            assert!(!output_object.contains_key("tty"), "{official}: {output}");
+            assert!(
+                !output_object.contains_key("session_id"),
+                "{official}: {output}"
+            );
             assert!(
                 !output
                     .get("cmd")

@@ -99,14 +99,22 @@ fn load_official_tools() -> OfficialTools {
             tools.v1_order.push(name.to_string());
         }
     }
+    tools.v2_order = V2_ORDER.iter().map(|name| (*name).to_string()).collect();
+    tools.v2_set = tools.v2_order.iter().cloned().collect();
+    tools.v1_set = tools.v1_order.iter().cloned().collect();
     tools
 }
 
-pub fn official_tool_names(v1: bool) -> Vec<String> {
+fn official_tool_names_ref(v1: bool) -> &'static [String] {
     if v1 {
-        return OFFICIAL.v1_order.clone();
+        &OFFICIAL.v1_order
+    } else {
+        &OFFICIAL.v2_order
     }
-    V2_ORDER.iter().map(|name| (*name).to_string()).collect()
+}
+
+pub fn official_tool_names(v1: bool) -> Vec<String> {
+    official_tool_names_ref(v1).to_vec()
 }
 
 fn official_tool_definition(name: &str, v1: bool) -> Option<&'static OfficialDefinition> {
@@ -1279,7 +1287,7 @@ pub fn rename_and_complete_tools(
         declared.insert(name.clone(), wire);
     }
     let lane_official = official_tool_name_set_ref(v1);
-    sanitize_tool_history(payload, protocol, &declared, &renames, &lane_official);
+    sanitize_tool_history(payload, protocol, &declared, &renames, lane_official);
     rewrite_tool_references(payload, protocol, &renames);
     Some(renames)
 }

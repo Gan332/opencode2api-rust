@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-const SESSION_COOKIE: &str = "opencode2api_rust_session";
+const SESSION_COOKIES: &[&str] = &["opencode2api_session", "opencode2api_rust_session"];
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -61,9 +61,14 @@ impl HttpResponse {
                 continue;
             }
             let pair = value.split(';').next().unwrap_or("").trim();
-            if let Some(rest) = pair.strip_prefix(&format!("{SESSION_COOKIE}=")) {
-                if !rest.is_empty() && !pair.contains('\r') && !pair.contains('\n') {
-                    return Some(pair.to_string());
+            if pair.contains('\r') || pair.contains('\n') {
+                continue;
+            }
+            for cookie in SESSION_COOKIES {
+                if let Some(rest) = pair.strip_prefix(&format!("{cookie}=")) {
+                    if !rest.is_empty() {
+                        return Some(pair.to_string());
+                    }
                 }
             }
         }

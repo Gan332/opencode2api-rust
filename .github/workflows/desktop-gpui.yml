@@ -40,7 +40,8 @@ jobs:
         with:
           workspaces: "desktop-gpui -> target"
           shared-key: desktop-gpui
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: true
       - name: Install GPUI system dependencies
         run: |
           sudo apt-get update

@@ -39,7 +39,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: clippy
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: true
       - name: Install BoringSSL build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config perl
       - run: cargo clippy --all-targets -- -D warnings
@@ -53,7 +54,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: true
       - name: Install BoringSSL build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config perl
       - run: cargo test --all-targets
@@ -67,7 +69,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: build-linux-x86_64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: true
       - name: Install BoringSSL build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config perl
       - name: Build release binary
@@ -90,7 +93,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: build-windows-x86_64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-on-failure: true
       - name: Build release binary
         run: cargo build --release
       - name: Verify single-file executable

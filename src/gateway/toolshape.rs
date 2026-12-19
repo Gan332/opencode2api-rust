@@ -1218,19 +1218,19 @@ pub fn rename_and_complete_tools(
             }
         }
     }
-    if protocol == Protocol::Chat || protocol == Protocol::Responses {
-        if payload.get("functions").is_some_and(Value::is_array) {
-            if let Some(Value::Array(legacy)) = payload.remove("functions") {
-                for raw in &legacy {
-                    if let Some(entry) = raw.as_object() {
-                        let name = str_at(entry, &["name"]);
-                        if !name.is_empty() {
-                            declared_names.push(name);
-                        }
+    if (protocol == Protocol::Chat || protocol == Protocol::Responses)
+        && payload.get("functions").is_some_and(Value::is_array)
+    {
+        if let Some(Value::Array(legacy)) = payload.remove("functions") {
+            for raw in &legacy {
+                if let Some(entry) = raw.as_object() {
+                    let name = str_at(entry, &["name"]);
+                    if !name.is_empty() {
+                        declared_names.push(name);
                     }
                 }
-                items.extend(convert_legacy_functions(&legacy, protocol));
             }
+            items.extend(convert_legacy_functions(&legacy, protocol));
         }
     }
     let codex_client = declared_names

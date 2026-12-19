@@ -508,7 +508,7 @@ fn code_block(p: Palette, id: &str, text: &str) -> AnyElement {
         .into_any_element()
 }
 
-fn pill(p: Palette, id: &str, text: &str, color: Hsla) -> AnyElement {
+fn pill(_p: Palette, id: &str, text: &str, color: Hsla) -> AnyElement {
     h_flex()
         .id(format!("{id}-pill"))
         .items_center()

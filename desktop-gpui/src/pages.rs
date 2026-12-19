@@ -10,7 +10,7 @@ fn nonempty(value: &str, fallback: &str) -> String {
 }
 
 impl DesktopApp {
-    fn overview_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn overview_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let Some(data) = self.overview.as_ref() else {
             let empty = vec![
@@ -453,7 +453,7 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn diagnostics_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn diagnostics_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let mut blocks: Vec<AnyElement> = Vec::new();
 
@@ -968,7 +968,7 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn access_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn access_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let Some(config) = self.config_data.as_ref() else {
             let empty = vec![
@@ -1143,7 +1143,7 @@ impl DesktopApp {
         card(p, id, title, subtitle, children)
     }
 
-    fn api_keys_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn api_keys_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let mut blocks: Vec<AnyElement> = Vec::new();
 
@@ -1427,7 +1427,7 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn quotas_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn quotas_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let mut blocks: Vec<AnyElement> = Vec::new();
 
@@ -1843,7 +1843,7 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn rotation_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn rotation_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let mut blocks: Vec<AnyElement> = Vec::new();
 
@@ -2111,7 +2111,7 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn config_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn config_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let mut blocks: Vec<AnyElement> = Vec::new();
         let mut children: Vec<AnyElement> = Vec::new();
@@ -2207,7 +2207,7 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn account_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn account_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(Theme::global(cx));
         let mut blocks: Vec<AnyElement> = Vec::new();
         let current_user = self

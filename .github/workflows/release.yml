@@ -110,3 +110,52 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           files: ${{ steps.package.outputs.asset }}
           fail_on_unmatched_files: true
+
+  build-windows:
+    name: Build Windows x86_64
+    needs: [prepare, verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows-x86_64
+          save-if: false
+      - name: Build
+        env:
+          OPENCODE2API_VERSION: ${{ needs.prepare.outputs.release_tag }}
+        run: cargo build --release
+      - name: Package
+        id: package
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          TARGET: x86_64-pc-windows-msvc
+        run: |
+          $packageName = "opencode2api_$($env:RELEASE_TAG)_$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path "dist/$packageName" | Out-Null
+          Copy-Item "target/release/opencode2api.exe" "dist/$packageName/"
+          foreach ($file in @("README.md", "README.zh-CN.md", "README.vi.md", "README.it.md", "LICENSE", "config.example.json")) {
+            if (Test-Path $file) { Copy-Item $file "dist/$packageName/" }
+          }
+          if (Test-Path docs) { Copy-Item docs "dist/$packageName/" -Recurse }
+          Compress-Archive -Path "dist/$packageName" -DestinationPath "dist/$packageName.zip"
+          $hash = (Get-FileHash "target/release/opencode2api.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  opencode2api.exe" | Set-Content -Encoding ascii SHA256SUMS
+          "asset=dist/$packageName.zip" >> $env:GITHUB_OUTPUT
+          "name=$packageName" >> $env:GITHUB_OUTPUT
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode2api-Windows
+          path: |
+            target/release/opencode2api.exe
+            SHA256SUMS
+          if-no-files-found: error
+      - name: Upload release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          files: ${{ steps.package.outputs.asset }}
+          fail_on_unmatched_files: true

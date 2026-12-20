@@ -8,12 +8,11 @@ use crate::protocol::bridge::{
 };
 use crate::protocol::content::{
     append_bridge_block, bridge_arguments_json, bridge_blocks_text, chat_response_format,
-    custom_tool_call_arguments, decode_anthropic_blocks_checked,
-    decode_anthropic_tool_choice, decode_chat_reasoning, decode_chat_tool_choice,
-    decode_openai_blocks_checked, decode_responses_reasoning, decode_responses_tool_choice,
-    encode_anthropic_blocks, encode_anthropic_tool_choice, encode_chat_blocks,
-    encode_chat_tool_choice, encode_responses_reasoning_input, encode_responses_tool_choice,
-    responses_text_format,
+    custom_tool_call_arguments, decode_anthropic_blocks_checked, decode_anthropic_tool_choice,
+    decode_chat_reasoning, decode_chat_tool_choice, decode_openai_blocks_checked,
+    decode_responses_reasoning, decode_responses_tool_choice, encode_anthropic_blocks,
+    encode_anthropic_tool_choice, encode_chat_blocks, encode_chat_tool_choice,
+    encode_responses_reasoning_input, encode_responses_tool_choice, responses_text_format,
 };
 use crate::protocol::Protocol;
 use anyhow::{bail, Result};

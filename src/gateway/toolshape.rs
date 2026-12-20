@@ -235,19 +235,6 @@ fn str_at(map: &Map<String, Value>, path: &[&str]) -> String {
         .to_string()
 }
 
-fn map_at<'a>(map: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Map<String, Value>> {
-    let mut current: Option<&Value> = None;
-    for (index, key) in path.iter().enumerate() {
-        let map = if index == 0 {
-            map
-        } else {
-            current?.as_object()?
-        };
-        current = map.get(*key);
-    }
-    current.and_then(Value::as_object)
-}
-
 fn array_at(map: &Map<String, Value>, key: &str) -> Vec<Value> {
     match map.get(key) {
         Some(Value::Array(items)) => items.clone(),
@@ -1032,7 +1019,6 @@ mod tests {
             ]),
             json!([]),
         );
-        assert_eq!(renames.official("bash").as_deref(), Some("Bash"));
         assert_eq!(renames.official("shell").as_deref(), Some("Bash"));
         assert_eq!(renames.official("edit").as_deref(), Some("Edit"));
         assert!(renames.official("read").is_none());

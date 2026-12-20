@@ -219,7 +219,12 @@ fn kx_rank(name: rustls::NamedGroup) -> u8 {
 /// signature order, its four curves, HTTP/1.1 as the only ALPN protocol and
 /// the status/SCT extensions Bun always sends.
 pub fn bun_ssl_connector() -> Result<boring::ssl::SslConnector> {
+    let mut roots = boring::x509::store::X509StoreBuilder::new()?;
+    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        roots.add_cert(boring::x509::X509::from_der(cert)?)?;
+    }
     let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())?;
+    builder.set_cert_store(roots.build());
     builder.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_2))?;
     builder.set_max_proto_version(Some(boring::ssl::SslVersion::TLS1_3))?;
     builder.set_grease_enabled(false);

@@ -2,7 +2,7 @@
 //! official-looking CLI tool set, then register the argument adapters that map
 //! official calls back onto the client's own tools.
 
-use crate::protocol::tools::{client_tool_wire_name, ToolRenames};
+use crate::protocol::tools::{client_tool_wire_name, fold_tool_name, ToolRenames};
 use crate::protocol::Protocol;
 use once_cell::sync::Lazy;
 use serde_json::{json, Map, Value};
@@ -881,6 +881,9 @@ pub fn rename_and_complete_tools(
             payload.remove("functions");
         }
     }
+    let codex_client = declared_names
+        .iter()
+        .any(|name| fold_tool_name(name) == "execcommand");
     let mut shaped = Vec::with_capacity(items.len() + official_tool_names(v1).len());
     for item in items {
         let Some(mut entry) = item.as_object().cloned() else {
@@ -906,10 +909,14 @@ pub fn rename_and_complete_tools(
         }
         shaped.push(Value::Object(entry));
     }
-    shaped.extend(official_toolset(protocol, v1, platform));
+    if !codex_client {
+        shaped.extend(official_toolset(protocol, v1, platform));
+    }
     payload.insert("tools".into(), Value::Array(shaped));
-    let official_names = official_tool_names(v1);
-    bind_official_tool_aliases(&mut renames, &declared_names, &official_names);
+    if !codex_client {
+        let official_names = official_tool_names(v1);
+        bind_official_tool_aliases(&mut renames, &declared_names, &official_names);
+    }
     let mut declared = BTreeMap::new();
     for name in &declared_names {
         if let Some(wire) = renames.wire(name) {
@@ -1054,5 +1061,67 @@ mod tests {
             items[1].get("type").and_then(Value::as_str),
             Some("custom_tool_call_output")
         );
+    }
+
+    #[test]
+    fn codex_native_tools_pass_through_without_official_bindings() {
+        let (payload, renames) = shape(
+            json!([
+                {"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {}}},
+                {"type": "custom", "name": "apply_patch"}
+            ]),
+            json!([]),
+        );
+        let shaped_tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("tools are an array");
+        assert_eq!(shaped_tools.len(), 2);
+        assert!(renames.official("shell").is_none());
+        assert!(renames.official("write").is_none());
+        assert!(renames.official("patch").is_none());
+        assert!(renames.official("read").is_none());
+        let exec_wire = renames
+            .wire("exec_command")
+            .expect("exec_command keeps a wire name");
+        assert!(exec_wire.starts_with("mcp_"));
+        assert_eq!(renames.restore(&exec_wire), "exec_command");
+        let patch_wire = renames
+            .wire("apply_patch")
+            .expect("apply_patch keeps a wire name");
+        assert!(patch_wire.starts_with("mcp_"));
+        assert_eq!(renames.restore(&patch_wire), "apply_patch");
+    }
+
+    #[test]
+    fn codex_client_does_not_bind_write_and_edit() {
+        let (_payload, renames) = shape(
+            json!([
+                {"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {}}},
+                {"type": "function", "name": "write", "parameters": {"type": "object", "properties": {}}},
+                {"type": "function", "name": "edit", "parameters": {"type": "object", "properties": {}}}
+            ]),
+            json!([]),
+        );
+        assert!(renames.official("write").is_none());
+        assert!(renames.official("edit").is_none());
+    }
+
+    #[test]
+    fn exec_only_client_passes_through_without_shell_transforms() {
+        let (payload, renames) = shape(
+            json!([
+                {"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {}}}
+            ]),
+            json!([]),
+        );
+        assert!(renames.official("shell").is_none());
+        assert!(renames.official("read").is_none());
+        assert!(renames.official("write").is_none());
+        let shaped_tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("tools are an array");
+        assert_eq!(shaped_tools.len(), 1);
     }
 }

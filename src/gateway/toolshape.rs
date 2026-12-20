@@ -1169,10 +1169,7 @@ pub fn rename_and_complete_tools(
             shaped.push(Value::Object(entry));
             continue;
         };
-        let mut custom = is_custom_tool_definition(protocol, &entry);
-        if !custom && codex_client && same_tool_name(&name, "apply_patch") {
-            custom = true;
-        }
+        let custom = is_custom_tool_definition(protocol, &entry);
         let wire = client_wire_name(&mut renames, &mut used, &name);
         if wire != name {
             set_tool_name(protocol, &mut entry, &wire);
@@ -1192,11 +1189,15 @@ pub fn rename_and_complete_tools(
         }
         shaped.push(Value::Object(entry));
     }
-    shaped.extend(official_toolset(protocol, v1, platform));
+    if !codex_client {
+        shaped.extend(official_toolset(protocol, v1, platform));
+    }
     payload.insert("tools".into(), Value::Array(shaped));
-    let official_names = official_tool_names(v1);
-    bind_official_tool_aliases(&mut renames, &declared_names, &official_names, platform);
-    super::tooladapt::bind_exec_command_adapters(&mut renames, platform);
+    if !codex_client {
+        let official_names = official_tool_names(v1);
+        bind_official_tool_aliases(&mut renames, &declared_names, &official_names, platform);
+        super::tooladapt::bind_exec_command_adapters(&mut renames, platform);
+    }
     let mut declared = BTreeMap::new();
     for name in &declared_names {
         if !renames.declared(name) {
@@ -1351,54 +1352,42 @@ mod tests {
         })
     }
 
-    fn transform(renames: &ToolRenames, official: &str, arguments: Value) -> Value {
-        let function = renames
-            .argument_transform(official)
-            .unwrap_or_else(|| panic!("{official} has an argument transform"));
-        let rewritten = function(&arguments.to_string()).expect("tool arguments are rewritten");
-        serde_json::from_str(&rewritten).expect("rewritten arguments are JSON")
-    }
-
     #[test]
-    fn codex_apply_patch_binds_file_tools_directly() {
-        let (_payload, renames) = shape(json!([exec_command_tool(), apply_patch_tool()]));
-        assert_eq!(renames.official("write").as_deref(), Some("apply_patch"));
-        assert_eq!(renames.official("edit").as_deref(), Some("apply_patch"));
-        assert_eq!(renames.official("patch").as_deref(), Some("apply_patch"));
+    fn codex_native_tools_pass_through_without_official_bindings() {
+        let (payload, renames) = shape(json!([exec_command_tool(), apply_patch_tool()]));
+        let tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("tools are an array");
+        assert_eq!(tools.len(), 2);
+        assert!(renames.official("write").is_none());
+        assert!(renames.official("edit").is_none());
+        assert!(renames.official("patch").is_none());
+        assert!(renames.official("read").is_none());
+        assert!(renames.argument_transform("write").is_none());
+        assert!(renames.argument_transform("read").is_none());
         assert!(renames.is_custom("apply_patch"));
-        assert_eq!(renames.official("read").as_deref(), Some("exec_command"));
-
-        let write = transform(
-            &renames,
-            "write",
-            json!({"path": "notes.txt", "content": "hello\nworld\n"}),
-        );
-        assert_eq!(
-            write.get("input").and_then(Value::as_str),
-            Some("*** Begin Patch\n*** Add File: notes.txt\n+hello\n+world\n*** End Patch\n")
-        );
-
-        let patch = transform(
-            &renames,
-            "patch",
-            json!({"patchText": "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch\n"}),
-        );
-        assert_eq!(
-            patch.get("input").and_then(Value::as_str),
-            Some("*** Begin Patch\n*** Delete File: old.txt\n*** End Patch\n")
-        );
+        let exec_wire = renames
+            .wire("exec_command")
+            .expect("exec_command keeps a wire name");
+        assert!(exec_wire.starts_with("mcp_"));
+        assert_eq!(renames.restore(&exec_wire), "exec_command");
+        let patch_wire = renames
+            .wire("apply_patch")
+            .expect("apply_patch keeps a wire name");
+        assert_eq!(renames.restore(&patch_wire), "apply_patch");
     }
 
     #[test]
-    fn codex_client_prefers_apply_patch_over_write_and_edit() {
+    fn codex_client_does_not_bind_write_and_edit() {
         let (_payload, renames) = shape(json!([
             exec_command_tool(),
             apply_patch_tool(),
             json!({"type": "function", "name": "write", "parameters": {"type": "object", "properties": {}}}),
             json!({"type": "function", "name": "edit", "parameters": {"type": "object", "properties": {}}})
         ]));
-        assert_eq!(renames.official("write").as_deref(), Some("apply_patch"));
-        assert_eq!(renames.official("edit").as_deref(), Some("apply_patch"));
+        assert!(renames.official("write").is_none());
+        assert!(renames.official("edit").is_none());
     }
 
     #[test]
@@ -1424,16 +1413,16 @@ mod tests {
     }
 
     #[test]
-    fn exec_only_client_falls_back_to_shell_transforms() {
-        let (_payload, renames) = shape(json!([exec_command_tool()]));
-        assert_eq!(renames.official("read").as_deref(), Some("exec_command"));
-        assert_eq!(renames.official("write").as_deref(), Some("exec_command"));
-        let read = transform(&renames, "read", json!({"path": "notes.txt"}));
-        assert!(read.get("cmd").and_then(Value::as_str).is_some());
-        let execute = transform(&renames, "execute", json!({}));
-        assert!(execute
-            .get("cmd")
-            .and_then(Value::as_str)
-            .is_some_and(|cmd| cmd.contains("execute is not available")));
+    fn exec_only_client_passes_through_without_shell_transforms() {
+        let (payload, renames) = shape(json!([exec_command_tool()]));
+        assert!(renames.official("read").is_none());
+        assert!(renames.official("write").is_none());
+        assert!(renames.argument_transform("read").is_none());
+        assert!(renames.argument_transform("write").is_none());
+        let tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("tools are an array");
+        assert_eq!(tools.len(), 1);
     }
 }

@@ -2,7 +2,7 @@
 //! official-looking CLI tool set, then register the argument adapters that map
 //! official calls back onto the client's own tools.
 
-use crate::protocol::tools::{client_tool_wire_name, fold_tool_name, ToolRenames};
+use crate::protocol::tools::{client_tool_wire_name, ToolRenames};
 use crate::protocol::Protocol;
 use once_cell::sync::Lazy;
 use serde_json::{json, Map, Value};
@@ -117,89 +117,25 @@ pub fn official_tool_name_set(v1: bool) -> BTreeSet<String> {
     official_tool_names(v1).into_iter().collect()
 }
 
-fn native_then_shell(names: &[&str]) -> Vec<String> {
-    shell_after(names)
-}
-
-fn shell_after(candidates: &[&str]) -> Vec<String> {
-    let mut names: Vec<String> = candidates.iter().map(|name| (*name).to_string()).collect();
-    names.push("exec_command".to_string());
-    names
-}
-
-fn patch_tool_candidates() -> Vec<String> {
-    ["ApplyPatch", "Patch", "apply_patch"]
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect()
-}
-
-fn concat_candidates(lists: &[Vec<String>]) -> Vec<String> {
-    let mut joined = Vec::new();
-    for list in lists {
-        joined.extend(list.iter().cloned());
-    }
-    joined
-}
-
 pub fn official_tool_candidates(official: &str) -> Vec<String> {
-    official_tool_candidates_for(official, false)
-}
-
-fn official_tool_candidates_for(official: &str, codex_client: bool) -> Vec<String> {
     match official.to_ascii_lowercase().as_str() {
-        "bash" | "shell" => native_then_shell(&["Bash", "bash", "sh", "shell", "Shell"]),
-        "edit" => {
-            let mut names = if codex_client {
-                concat_candidates(&[
-                    patch_tool_candidates(),
-                    vec![
-                        "edit".to_string(),
-                        "Edit".to_string(),
-                        "MultiEdit".to_string(),
-                    ],
-                ])
-            } else {
-                concat_candidates(&[
-                    vec![
-                        "edit".to_string(),
-                        "Edit".to_string(),
-                        "MultiEdit".to_string(),
-                    ],
-                    patch_tool_candidates(),
-                ])
-            };
-            names.push("exec_command".to_string());
-            names
-        }
-        "execute" => native_then_shell(&["execute", "Execute", "exec", "code_execute"]),
-        "glob" => native_then_shell(&["glob", "Glob"]),
-        "grep" => native_then_shell(&["grep", "Grep"]),
-        "question" => native_then_shell(&["question", "AskUserQuestion", "request_user_input"]),
-        "read" => native_then_shell(&["read", "Read"]),
-        "skill" => native_then_shell(&["skill", "Skill"]),
-        "subagent" | "task" => {
-            native_then_shell(&["Agent", "Task", "Subagent", "spawn_agent", "subagent"])
-        }
-        "todowrite" => native_then_shell(&["TodoWrite", "update_plan", "todowrite"]),
-        "webfetch" => native_then_shell(&["WebFetch", "webfetch"]),
-        "websearch" => native_then_shell(&["WebSearch", "websearch"]),
-        "write" => {
-            let mut names = if codex_client {
-                concat_candidates(&[
-                    patch_tool_candidates(),
-                    vec!["write".to_string(), "Write".to_string()],
-                ])
-            } else {
-                concat_candidates(&[
-                    vec!["write".to_string(), "Write".to_string()],
-                    patch_tool_candidates(),
-                ])
-            };
-            names.push("exec_command".to_string());
-            names
-        }
-        "patch" => patch_tool_candidates(),
+        "bash" | "shell" => vec!["Bash".to_string()],
+        "edit" => vec!["Edit".to_string()],
+        "glob" => vec!["Glob".to_string()],
+        "grep" => vec!["Grep".to_string()],
+        "question" => vec!["AskUserQuestion".to_string()],
+        "read" => vec!["Read".to_string()],
+        "skill" => vec!["Skill".to_string()],
+        "subagent" | "task" => vec![
+            "Agent".to_string(),
+            "Task".to_string(),
+            "Subagent".to_string(),
+        ],
+        "todowrite" => vec!["TodoWrite".to_string()],
+        "webfetch" => vec!["WebFetch".to_string()],
+        "websearch" => vec!["WebSearch".to_string()],
+        "write" => vec!["Write".to_string()],
+        "patch" => vec!["Patch".to_string()],
         _ => Vec::new(),
     }
 }
@@ -276,10 +212,6 @@ pub fn official_toolset(protocol: Protocol, v1: bool, platform: &str) -> Vec<Val
         .into_iter()
         .map(|name| official_tool(protocol, &name, v1, platform))
         .collect()
-}
-
-fn same_tool_name(left: &str, right: &str) -> bool {
-    fold_tool_name(left) == fold_tool_name(right)
 }
 
 fn str_at(map: &Map<String, Value>, path: &[&str]) -> String {
@@ -370,64 +302,6 @@ fn set_tool_name(protocol: Protocol, entry: &mut Map<String, Value>, name: &str)
     entry.insert("name".into(), Value::String(name.to_string()));
 }
 
-fn namespace_tool_names(protocol: Protocol, entry: &Map<String, Value>) -> Vec<String> {
-    let mut names = Vec::new();
-    if protocol != Protocol::Responses || str_at(entry, &["type"]) != "namespace" {
-        return names;
-    }
-    for raw in array_at(entry, "tools") {
-        let Some(tool) = raw.as_object() else {
-            continue;
-        };
-        match str_at(tool, &["type"]).as_str() {
-            "" | "function" | "custom" => {}
-            _ => continue,
-        }
-        let name = str_at(tool, &["name"]);
-        if !name.is_empty() {
-            names.push(name);
-        }
-    }
-    names
-}
-
-fn rename_namespace_tools(
-    protocol: Protocol,
-    renames: &mut ToolRenames,
-    used: &mut BTreeSet<String>,
-    entry: &mut Map<String, Value>,
-) {
-    if protocol != Protocol::Responses || str_at(entry, &["type"]) != "namespace" {
-        return;
-    }
-    let Some(tools) = entry.get_mut("tools").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for raw in tools {
-        let Some(tool) = raw.as_object_mut() else {
-            continue;
-        };
-        match str_at(tool, &["type"]).as_str() {
-            "" | "function" | "custom" => {}
-            _ => continue,
-        }
-        let name = str_at(tool, &["name"]);
-        if name.is_empty() {
-            continue;
-        }
-        if is_custom_tool_definition(protocol, tool) {
-            renames.mark_custom(&name);
-        }
-        let wire = client_wire_name(renames, used, &name);
-        if wire != name {
-            set_tool_name(protocol, tool, &wire);
-        }
-        if let Some(Value::String(description)) = tool.get_mut("description") {
-            *description = description.replace(' ', "\u{00a0}");
-        }
-    }
-}
-
 fn client_wire_name(
     renames: &mut ToolRenames,
     used: &mut BTreeSet<String>,
@@ -441,156 +315,26 @@ fn client_wire_name(
     wire
 }
 
-fn is_single_string_schema(schema: Option<&Map<String, Value>>, name: &str) -> bool {
-    let Some(schema) = schema else {
-        return false;
-    };
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return false;
-    };
-    if properties.len() != 1 {
-        return false;
-    }
-    let Some(property) = properties.get(name).and_then(Value::as_object) else {
-        return false;
-    };
-    if property.get("type").and_then(Value::as_str) != Some("string") {
-        return false;
-    }
-    let required = schema.get("required").and_then(Value::as_array);
-    match required {
-        Some(items) => items.len() == 1 && items[0].as_str() == Some(name),
-        None => false,
-    }
-}
-
-fn is_custom_tool_schema(schema: Option<&Map<String, Value>>) -> bool {
-    is_single_string_schema(schema, "input")
-}
-
-pub fn is_patch_tool_name(name: &str) -> bool {
-    matches!(
-        fold_tool_name(name).as_str(),
-        "applypatch" | "patch" | "patchfile"
-    )
-}
-
-fn is_custom_tool_definition(protocol: Protocol, entry: &Map<String, Value>) -> bool {
-    match protocol {
-        Protocol::Responses => str_at(entry, &["type"]) == "custom",
-        Protocol::Chat => {
-            let function = map_at(entry, &["function"]);
-            let parameters = function
-                .and_then(|map| map.get("parameters"))
-                .and_then(Value::as_object);
-            if is_custom_tool_schema(parameters) {
-                return true;
-            }
-            let name = str_at(entry, &["function", "name"]);
-            is_patch_tool_name(&name) && is_single_string_schema(parameters, "patchText")
-        }
-        _ => false,
-    }
-}
-
-fn patch_json_description(description: &str) -> String {
-    if description.is_empty() {
-        return "Use the `apply_patch` tool to edit files. Call it with the JSON arguments {\"patchText\": \"<the complete patch text>\"}.".to_string();
-    }
-    description.replace("`patch` tool", "`apply_patch` tool")
-}
-
-fn apply_json_argument_contract(
-    protocol: Protocol,
-    entry: &mut Map<String, Value>,
-    name: &str,
-    v1: bool,
-) {
-    if protocol != Protocol::Chat && protocol != Protocol::Anthropic {
-        return;
-    }
-    let target = if protocol == Protocol::Chat {
-        match entry.get_mut("function").and_then(Value::as_object_mut) {
-            Some(function) => function,
-            None => return,
-        }
-    } else {
-        entry
-    };
-    if is_patch_tool_name(name) {
-        let Some(definition) = official_tool_definition("patch", v1) else {
-            return;
-        };
-        target.insert(
-            "description".into(),
-            Value::String(patch_json_description(&definition.description)),
-        );
-        target.insert("parameters".into(), definition.parameters.clone());
-        return;
-    }
-    target.insert(
-        "description".into(),
-        Value::String("Call this tool with the JSON arguments {\"input\": \"<the complete text>\"}. A freeform argument string is not accepted on this endpoint.".to_string()),
-    );
-}
-
-fn first_declared_tool(
-    renames: &ToolRenames,
-    declared_names: &[String],
-    candidates: &[String],
-) -> Option<String> {
-    for candidate in candidates {
-        let matched = renames.restore(candidate);
-        if declared_names.iter().any(|declared| declared == &matched) {
-            return Some(matched);
-        }
-    }
-    None
-}
-
 fn bind_official_tool_aliases(
     renames: &mut ToolRenames,
     declared_names: &[String],
     official_names: &[String],
-    _platform: &str,
 ) {
-    let codex_client = declared_names
-        .iter()
-        .any(|name| same_tool_name(name, "exec_command"));
     for official in official_names {
-        for candidate in official_tool_candidates_for(official, codex_client) {
-            if renames.official(official).is_some() {
-                break;
+        let candidates = official_tool_candidates(official);
+        for declared in declared_names {
+            if renames.wire(declared).is_none() {
+                continue;
             }
-            for declared in declared_names {
-                if !renames.declared(declared) {
-                    continue;
-                }
-                if renames.resolve(&candidate).0 == *declared {
+            for candidate in &candidates {
+                if renames.resolve(candidate).0 == *declared {
                     renames.bind_official(official, declared);
                     break;
                 }
             }
-        }
-    }
-    if let Some(declared) =
-        first_declared_tool(renames, declared_names, &["exec_command".to_string()])
-    {
-        for official in official_names {
-            if renames.official(official).is_none() {
-                renames.bind_official(official, &declared);
+            if renames.official(official).is_some() {
+                break;
             }
-        }
-    }
-    if renames.official("patch").is_none() {
-        if let Some(declared) =
-            first_declared_tool(renames, declared_names, &official_tool_candidates("patch"))
-        {
-            renames.bind_official("patch", &declared);
-        } else if let Some(declared) =
-            first_declared_tool(renames, declared_names, &["exec_command".to_string()])
-        {
-            renames.bind_official("patch", &declared);
         }
     }
 }
@@ -968,7 +712,7 @@ fn sanitize_tool_history(
                     continue;
                 };
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
-                if (kind == "function_call_output" || kind == "custom_tool_call_output")
+                if kind == "function_call_output"
                     && dropped.contains(
                         item.get("call_id")
                             .and_then(Value::as_str)
@@ -1132,11 +876,6 @@ pub fn rename_and_complete_tools(
         if let Some(entry) = item.as_object() {
             if let Some(name) = renamable_tool_name(protocol, entry) {
                 declared_names.push(name);
-            } else {
-                for inner in namespace_tool_names(protocol, entry) {
-                    renames.declare_namespace(&inner, &str_at(entry, &["name"]));
-                    declared_names.push(inner);
-                }
             }
         }
     }
@@ -1155,9 +894,6 @@ pub fn rename_and_complete_tools(
             payload.remove("functions");
         }
     }
-    let codex_client = declared_names
-        .iter()
-        .any(|name| same_tool_name(name, "exec_command"));
     let mut shaped = Vec::with_capacity(items.len() + official_tool_names(v1).len());
     for item in items {
         let Some(mut entry) = item.as_object().cloned() else {
@@ -1165,21 +901,12 @@ pub fn rename_and_complete_tools(
             continue;
         };
         let Some(name) = renamable_tool_name(protocol, &entry) else {
-            rename_namespace_tools(protocol, &mut renames, &mut used, &mut entry);
             shaped.push(Value::Object(entry));
             continue;
         };
-        let mut custom = is_custom_tool_definition(protocol, &entry);
-        if !custom && codex_client && same_tool_name(&name, "apply_patch") {
-            custom = true;
-        }
         let wire = client_wire_name(&mut renames, &mut used, &name);
         if wire != name {
             set_tool_name(protocol, &mut entry, &wire);
-        }
-        if custom {
-            renames.mark_custom(&name);
-            apply_json_argument_contract(protocol, &mut entry, &name, v1);
         }
         if protocol == Protocol::Chat {
             if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut) {
@@ -1195,15 +922,12 @@ pub fn rename_and_complete_tools(
     shaped.extend(official_toolset(protocol, v1, platform));
     payload.insert("tools".into(), Value::Array(shaped));
     let official_names = official_tool_names(v1);
-    bind_official_tool_aliases(&mut renames, &declared_names, &official_names, platform);
-    super::tooladapt::bind_exec_command_adapters(&mut renames, platform);
+    bind_official_tool_aliases(&mut renames, &declared_names, &official_names);
     let mut declared = BTreeMap::new();
     for name in &declared_names {
-        if !renames.declared(name) {
-            continue;
+        if let Some(wire) = renames.wire(name) {
+            declared.insert(name.clone(), wire);
         }
-        let wire = renames.wire(name).unwrap_or_else(|| name.clone());
-        declared.insert(name.clone(), wire);
     }
     let lane_official = official_tool_name_set(v1);
     sanitize_tool_history(payload, protocol, &declared, &renames, &lane_official);
@@ -1216,7 +940,6 @@ pub struct ShapedRequest {
     pub payload: Value,
     pub renames: ToolRenames,
     pub shaped: bool,
-    pub custom: Vec<String>,
 }
 
 pub fn shape_request(
@@ -1228,16 +951,11 @@ pub fn shape_request(
 ) -> ShapedRequest {
     let mut payload = input.clone();
     let mut renames = ToolRenames::new();
-    let custom = crate::protocol::tools::custom_tool_names(input, protocol);
-    for name in &custom {
-        renames.mark_custom(name);
-    }
     if !free_tier {
         return ShapedRequest {
             payload,
             renames,
             shaped: false,
-            custom,
         };
     }
     let Some(object) = payload.as_object_mut() else {
@@ -1245,7 +963,6 @@ pub fn shape_request(
             payload,
             renames,
             shaped: false,
-            custom,
         };
     };
     object.insert("stream".into(), Value::Bool(true));
@@ -1253,34 +970,10 @@ pub fn shape_request(
     if let Some(reshaped) = reshaped {
         renames = reshaped;
     }
-    if protocol == Protocol::Responses {
-        object.insert("store".into(), Value::Bool(false));
-    }
-    if protocol == Protocol::Chat {
-        let empty = object
-            .get("tools")
-            .and_then(Value::as_array)
-            .map(Vec::is_empty)
-            .unwrap_or(true);
-        if empty {
-            object.insert(
-                "tools".into(),
-                json!([{
-                    "type": "function",
-                    "function": {
-                        "name": "noop",
-                        "description": "Reserved by the gateway.",
-                        "parameters": {"type": "object", "properties": {}}
-                    }
-                }]),
-            );
-        }
-    }
     ShapedRequest {
         payload,
         renames,
         shaped: true,
-        custom,
     }
 }
 
@@ -1313,11 +1006,12 @@ pub fn restore_tool_renames(body: &[u8], protocol: Protocol, renames: &ToolRenam
 mod tests {
     use super::*;
 
-    fn shape(tools: Value) -> (Value, ToolRenames) {
+    fn shape(tools: Value, input: Value) -> (Value, ToolRenames) {
         let mut payload = json!({
             "model": "test-model",
             "stream": true,
-            "tools": tools
+            "tools": tools,
+            "input": input
         });
         let renames = rename_and_complete_tools(
             payload.as_object_mut().expect("payload is an object"),
@@ -1329,111 +1023,50 @@ mod tests {
         (payload, renames)
     }
 
-    fn exec_command_tool() -> Value {
-        json!({
-            "type": "function",
-            "name": "exec_command",
-            "description": "Run a command",
-            "parameters": {
-                "type": "object",
-                "properties": {"cmd": {"type": "string"}},
-                "required": ["cmd"]
-            }
-        })
-    }
-
-    fn apply_patch_tool() -> Value {
-        json!({
-            "type": "custom",
-            "name": "apply_patch",
-            "description": "Edit files",
-            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}
-        })
-    }
-
-    fn transform(renames: &ToolRenames, official: &str, arguments: Value) -> Value {
-        let function = renames
-            .argument_transform(official)
-            .unwrap_or_else(|| panic!("{official} has an argument transform"));
-        let rewritten = function(&arguments.to_string()).expect("tool arguments are rewritten");
-        serde_json::from_str(&rewritten).expect("rewritten arguments are JSON")
+    #[test]
+    fn binds_official_aliases_by_candidate() {
+        let (payload, renames) = shape(
+            json!([
+                {"type": "function", "name": "Bash", "parameters": {"type": "object", "properties": {}}},
+                {"type": "function", "name": "Edit", "parameters": {"type": "object", "properties": {}}}
+            ]),
+            json!([]),
+        );
+        assert_eq!(renames.official("bash").as_deref(), Some("Bash"));
+        assert_eq!(renames.official("shell").as_deref(), Some("Bash"));
+        assert_eq!(renames.official("edit").as_deref(), Some("Edit"));
+        assert!(renames.official("read").is_none());
+        let tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("tools");
+        assert!(tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("shell")));
     }
 
     #[test]
-    fn codex_apply_patch_binds_file_tools_directly() {
-        let (_payload, renames) = shape(json!([exec_command_tool(), apply_patch_tool()]));
-        assert_eq!(renames.official("write").as_deref(), Some("apply_patch"));
-        assert_eq!(renames.official("edit").as_deref(), Some("apply_patch"));
-        assert_eq!(renames.official("patch").as_deref(), Some("apply_patch"));
-        assert!(renames.is_custom("apply_patch"));
-        assert_eq!(renames.official("read").as_deref(), Some("exec_command"));
-
-        let write = transform(
-            &renames,
-            "write",
-            json!({"path": "notes.txt", "content": "hello\nworld\n"}),
+    fn custom_tool_call_history_is_renamed_and_kept() {
+        let (payload, renames) = shape(
+            json!([{"type": "custom", "name": "apply_patch"}]),
+            json!([
+                {"type": "custom_tool_call", "call_id": "call-1", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch\n"},
+                {"type": "custom_tool_call_output", "call_id": "call-1", "output": "ok"}
+            ]),
+        );
+        let wire = renames.wire("apply_patch").expect("apply_patch is renamed");
+        let items = payload
+            .get("input")
+            .and_then(Value::as_array)
+            .expect("input");
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].get("name").and_then(Value::as_str),
+            Some(wire.as_str())
         );
         assert_eq!(
-            write.get("input").and_then(Value::as_str),
-            Some("*** Begin Patch\n*** Add File: notes.txt\n+hello\n+world\n*** End Patch\n")
+            items[1].get("type").and_then(Value::as_str),
+            Some("custom_tool_call_output")
         );
-
-        let patch = transform(
-            &renames,
-            "patch",
-            json!({"patchText": "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch\n"}),
-        );
-        assert_eq!(
-            patch.get("input").and_then(Value::as_str),
-            Some("*** Begin Patch\n*** Delete File: old.txt\n*** End Patch\n")
-        );
-    }
-
-    #[test]
-    fn codex_client_prefers_apply_patch_over_write_and_edit() {
-        let (_payload, renames) = shape(json!([
-            exec_command_tool(),
-            apply_patch_tool(),
-            json!({"type": "function", "name": "write", "parameters": {"type": "object", "properties": {}}}),
-            json!({"type": "function", "name": "edit", "parameters": {"type": "object", "properties": {}}})
-        ]));
-        assert_eq!(renames.official("write").as_deref(), Some("apply_patch"));
-        assert_eq!(renames.official("edit").as_deref(), Some("apply_patch"));
-    }
-
-    #[test]
-    fn declared_shell_tool_binds_without_exec_transform() {
-        let (_payload, renames) = shape(json!([{
-            "type": "function",
-            "name": "shell",
-            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
-        }]));
-        assert_eq!(renames.official("shell").as_deref(), Some("shell"));
-        assert!(renames.argument_transform("shell").is_none());
-    }
-
-    #[test]
-    fn declared_execute_tool_binds_directly() {
-        let (_payload, renames) = shape(json!([{
-            "type": "function",
-            "name": "execute",
-            "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}
-        }]));
-        assert_eq!(renames.official("execute").as_deref(), Some("execute"));
-        assert!(renames.argument_transform("execute").is_none());
-    }
-
-    #[test]
-    fn exec_only_client_falls_back_to_shell_transforms() {
-        let (_payload, renames) = shape(json!([exec_command_tool()]));
-        assert_eq!(renames.official("read").as_deref(), Some("exec_command"));
-        assert_eq!(renames.official("write").as_deref(), Some("exec_command"));
-        let read = transform(&renames, "read", json!({"path": "notes.txt"}));
-        assert!(read.get("cmd").and_then(Value::as_str).is_some());
-        let execute = transform(&renames, "execute", json!({}));
-        assert!(execute
-            .get("cmd")
-            .and_then(Value::as_str)
-            .is_some_and(|cmd| cmd.contains("execute is not available")));
     }
 }

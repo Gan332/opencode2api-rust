@@ -759,14 +759,11 @@ pub struct BridgeStreamTool {
     pub id: String,
     pub item_id: String,
     pub name: String,
-    pub wire_name: String,
     pub arguments: String,
     pub index: usize,
     pub anthropic_index: usize,
     pub started: bool,
     pub emitted_arguments: usize,
-    pub custom: bool,
-    pub deferred: bool,
 }
 
 pub struct BridgeStreamEncoder {
@@ -913,7 +910,6 @@ impl BridgeStreamEncoder {
                         tool.id = event.tool_id.clone();
                     }
                     if !event.tool_name.is_empty() {
-                        tool.wire_name = event.tool_name.clone();
                         tool.name = resolved.clone();
                     }
                 }
@@ -923,7 +919,6 @@ impl BridgeStreamEncoder {
                         tool.id = event.tool_id.clone();
                     }
                     if !event.tool_name.is_empty() {
-                        tool.wire_name = event.tool_name.clone();
                         tool.name = resolved;
                     }
                 }
@@ -939,7 +934,6 @@ impl BridgeStreamEncoder {
                         tool.id = event.tool_id.clone();
                     }
                     if !event.tool_name.is_empty() {
-                        tool.wire_name = event.tool_name.clone();
                         tool.name = resolved;
                     }
                     tool.arguments.push_str(&event.text);
@@ -1322,12 +1316,8 @@ impl BridgeStreamEncoder {
             self.sse("content_block_stop", &data.to_string());
             self.text_open = false;
         }
-        let custom = self.renames.is_custom(&tool.wire_name);
-        let deferred = custom || self.renames.argument_transform(&tool.wire_name).is_some();
         if let Some(stored) = self.tools.get_mut(key) {
             stored.started = true;
-            stored.custom = custom;
-            stored.deferred = deferred;
         }
         match self.target {
             Protocol::Chat => {
@@ -1347,25 +1337,11 @@ impl BridgeStreamEncoder {
                 }
                 let mut item = JMap::new();
                 item.insert("id".into(), Value::String(tool.item_id.clone()));
-                item.insert(
-                    "type".into(),
-                    Value::String(if custom {
-                        "custom_tool_call".into()
-                    } else {
-                        "function_call".into()
-                    }),
-                );
+                item.insert("type".into(), Value::String("function_call".into()));
                 item.insert("status".into(), Value::String("in_progress".into()));
+                item.insert("arguments".into(), Value::String(String::new()));
                 item.insert("call_id".into(), Value::String(tool.id.clone()));
                 item.insert("name".into(), Value::String(tool.name.clone()));
-                if custom {
-                    item.insert("input".into(), Value::String(String::new()));
-                } else {
-                    item.insert("arguments".into(), Value::String(String::new()));
-                }
-                if let Some(namespace) = self.renames.namespace(&tool.name) {
-                    item.insert("namespace".into(), Value::String(namespace));
-                }
                 let item = Value::Object(item);
                 let seq = self.next_sequence();
                 let data = jsonutil::parse_json_or_string(&format!(
@@ -1396,7 +1372,7 @@ impl BridgeStreamEncoder {
         let Some(tool) = self.tools.get(key).cloned() else {
             return Ok(());
         };
-        if !tool.started || tool.deferred || tool.emitted_arguments >= tool.arguments.len() {
+        if !tool.started || tool.emitted_arguments >= tool.arguments.len() {
             return Ok(());
         }
         let delta = tool.arguments[tool.emitted_arguments..].to_string();
@@ -1416,9 +1392,6 @@ impl BridgeStreamEncoder {
                 self.chat_chunk(&data, Value::Null);
             }
             Protocol::Responses => {
-                if tool.custom {
-                    return Ok(());
-                }
                 let seq = self.next_sequence();
                 let data = jsonutil::parse_json_or_string(&format!(
                     "{{\"type\":\"response.function_call_arguments.delta\",\"delta\":{},\"item_id\":{},\"output_index\":{},\"sequence_number\":{seq}}}",
@@ -1441,29 +1414,6 @@ impl BridgeStreamEncoder {
         Ok(())
     }
 
-    fn flush_deferred_arguments(&mut self, key: &str) -> Result<()> {
-        let Some(tool) = self.tools.get(key).cloned() else {
-            return Ok(());
-        };
-        if !tool.started || !tool.deferred {
-            return Ok(());
-        }
-        let mut arguments = tool.arguments.clone();
-        if let Some(transform) = self.renames.argument_transform(&tool.wire_name) {
-            if let Ok(rewritten) = transform(&arguments) {
-                if !rewritten.is_empty() {
-                    arguments = rewritten;
-                }
-            }
-        }
-        if let Some(stored) = self.tools.get_mut(key) {
-            stored.arguments = arguments;
-            stored.deferred = false;
-            stored.emitted_arguments = 0;
-        }
-        self.emit_pending_tool_arguments(key)
-    }
-
     pub fn finish(&mut self) -> Result<()> {
         if self.done {
             return Ok(());
@@ -1481,9 +1431,6 @@ impl BridgeStreamEncoder {
         }
         if is_tool_stop(&self.stop) && !self.any_tool_started() {
             self.stop = "stop".into();
-        }
-        for key in self.order.clone() {
-            self.flush_deferred_arguments(&key)?;
         }
         self.finish_reasoning()?;
         match self.target {
@@ -1621,37 +1568,6 @@ impl BridgeStreamEncoder {
             if arguments.is_empty() {
                 arguments = "{}".into();
             }
-            if tool.custom {
-                self.emit_pending_tool_arguments(&key)?;
-                let input = crate::protocol::response::freeform_tool_input(&arguments);
-                let seq = self.next_sequence();
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"response.custom_tool_call_input.done\",\"input\":{},\"item_id\":{},\"output_index\":{},\"sequence_number\":{seq}}}",
-                    serde_json::to_string(&input).unwrap_or_else(|_| "\"\"".into()),
-                    serde_json::to_string(&tool.item_id).unwrap_or_else(|_| "\"\"".into()),
-                    tool.index
-                ));
-                self.sse("response.custom_tool_call_input.done", &data.to_string());
-                let mut item = JMap::new();
-                item.insert("id".into(), Value::String(tool.item_id.clone()));
-                item.insert("type".into(), Value::String("custom_tool_call".into()));
-                item.insert("status".into(), Value::String("completed".into()));
-                item.insert("input".into(), Value::String(input));
-                item.insert("call_id".into(), Value::String(tool.id.clone()));
-                item.insert("name".into(), Value::String(tool.name.clone()));
-                if let Some(namespace) = self.renames.namespace(&tool.name) {
-                    item.insert("namespace".into(), Value::String(namespace));
-                }
-                let item = Value::Object(item);
-                let seq = self.next_sequence();
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"response.output_item.done\",\"output_index\":{},\"item\":{},\"sequence_number\":{seq}}}",
-                    tool.index,
-                    serde_json::to_string(&item).unwrap_or_else(|_| "{}".into())
-                ));
-                self.sse("response.output_item.done", &data.to_string());
-                continue;
-            }
             let seq = self.next_sequence();
             let data = jsonutil::parse_json_or_string(&format!(
                 "{{\"type\":\"response.function_call_arguments.done\",\"arguments\":{},\"item_id\":{},\"output_index\":{},\"sequence_number\":{seq}}}",
@@ -1667,9 +1583,6 @@ impl BridgeStreamEncoder {
             item.insert("arguments".into(), Value::String(arguments));
             item.insert("call_id".into(), Value::String(tool.id.clone()));
             item.insert("name".into(), Value::String(tool.name.clone()));
-            if let Some(namespace) = self.renames.namespace(&tool.name) {
-                item.insert("namespace".into(), Value::String(namespace));
-            }
             let item = Value::Object(item);
             let seq = self.next_sequence();
             let data = jsonutil::parse_json_or_string(&format!(

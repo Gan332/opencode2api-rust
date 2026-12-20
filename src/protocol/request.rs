@@ -8,7 +8,7 @@ use crate::protocol::bridge::{
 };
 use crate::protocol::content::{
     append_bridge_block, bridge_arguments_json, bridge_blocks_text, chat_response_format,
-    custom_tool_call_arguments, custom_tool_schema, decode_anthropic_blocks_checked,
+    custom_tool_call_arguments, decode_anthropic_blocks_checked,
     decode_anthropic_tool_choice, decode_chat_reasoning, decode_chat_tool_choice,
     decode_openai_blocks_checked, decode_responses_reasoning, decode_responses_tool_choice,
     encode_anthropic_blocks, encode_anthropic_tool_choice, encode_chat_blocks,
@@ -338,7 +338,7 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
                 let Some(tool) = raw.as_object() else {
                     bail!("tools[{i}] must be an object");
                 };
-                append_responses_tool(&Value::Object(tool.clone()), 0, &mut request);
+                append_responses_tool(&Value::Object(tool.clone()), &mut request);
             }
             request.tool_choice =
                 decode_responses_tool_choice(input.get("tool_choice").unwrap_or(&Value::Null));
@@ -436,40 +436,24 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
     Ok(request)
 }
 
-fn append_responses_tool(tool: &Value, depth: usize, request: &mut BridgeRequest) {
-    match string_of(tool, "type").as_str() {
-        "function" => request.tools.push(BridgeTool {
-            name: string_of(tool, "name"),
-            description: string_of(tool, "description"),
-            schema: tool
-                .as_object()
-                .and_then(|map| map.get("parameters"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            strict: tool
-                .as_object()
-                .and_then(|map| map.get("strict"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        }),
-        "custom" => {
-            let name = string_of(tool, "name");
-            request.tools.push(BridgeTool {
-                name: name.clone(),
-                description: string_of(tool, "description"),
-                schema: custom_tool_schema(&name),
-                strict: false,
-            });
-        }
-        "namespace" if depth == 0 => {
-            if let Some(map) = tool.as_object() {
-                for raw in jsonutil::slice_at(map, &["tools"]) {
-                    append_responses_tool(&raw, depth + 1, request);
-                }
-            }
-        }
-        _ => {}
+fn append_responses_tool(tool: &Value, request: &mut BridgeRequest) {
+    if string_of(tool, "type") != "function" {
+        return;
     }
+    request.tools.push(BridgeTool {
+        name: string_of(tool, "name"),
+        description: string_of(tool, "description"),
+        schema: tool
+            .as_object()
+            .and_then(|map| map.get("parameters"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        strict: tool
+            .as_object()
+            .and_then(|map| map.get("strict"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    });
 }
 
 fn anthropic_reasoning(input: &Value) -> Value {

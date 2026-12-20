@@ -1,35 +1,27 @@
 //! Client tool renaming and restoration for shaped free-tier requests.
 
-use crate::protocol::bridge::{slice_at, string_at, string_of};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 pub const CLIENT_TOOL_PREFIX: &str = "mcp_";
 const CLIENT_TOOL_DIGEST_LENGTH: usize = 12;
 const TOOL_WIRE_NAME_LIMIT: usize = 64;
 const TOOL_NAME_SEPARATORS: &str = "_.- \t\r\n";
 
-pub type ArgumentTransform = Arc<dyn Fn(&str) -> anyhow::Result<String> + Send + Sync>;
-
 #[derive(Clone, Default)]
 pub struct ToolRenames {
     to_wire: BTreeMap<String, String>,
     to_client: BTreeMap<String, String>,
     official: BTreeMap<String, String>,
-    custom: BTreeSet<String>,
     by_case: BTreeMap<String, String>,
     by_shape: BTreeMap<String, String>,
-    native: BTreeMap<String, String>,
-    transforms: BTreeMap<String, ArgumentTransform>,
 }
 
 impl std::fmt::Debug for ToolRenames {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolRenames")
             .field("count", &self.to_wire.len())
-            .field("custom", &self.custom.len())
             .finish()
     }
 }
@@ -41,10 +33,6 @@ impl ToolRenames {
 
     pub fn empty(&self) -> bool {
         self.to_wire.is_empty()
-    }
-
-    pub fn noop(&self) -> bool {
-        self.to_wire.is_empty() && self.custom.is_empty() && self.native.is_empty()
     }
 
     pub fn count(&self) -> usize {
@@ -65,27 +53,6 @@ impl ToolRenames {
         self.to_client.get(wire).cloned()
     }
 
-    pub fn mark_custom(&mut self, client: &str) {
-        if !client.is_empty() {
-            self.custom.insert(client.to_string());
-        }
-    }
-
-    pub fn has_custom(&self) -> bool {
-        !self.custom.is_empty()
-    }
-
-    pub fn is_custom(&self, name: &str) -> bool {
-        if name.is_empty() || self.custom.is_empty() {
-            return false;
-        }
-        if self.custom.contains(name) {
-            return true;
-        }
-        let client = self.resolve(name).0;
-        self.custom.contains(&client)
-    }
-
     pub fn bind_official(&mut self, official: &str, client: &str) {
         if official.is_empty() || client.is_empty() {
             return;
@@ -100,55 +67,6 @@ impl ToolRenames {
             return None;
         }
         self.official.get(official).cloned()
-    }
-
-    pub fn officials(&self) -> Vec<String> {
-        self.official.keys().cloned().collect()
-    }
-
-    pub fn set_argument_transform(&mut self, official: &str, transform: ArgumentTransform) {
-        if official.is_empty() {
-            return;
-        }
-        self.transforms.insert(official.to_string(), transform);
-    }
-
-    pub fn argument_transform(&self, name: &str) -> Option<ArgumentTransform> {
-        if name.is_empty() {
-            return None;
-        }
-        self.transforms.get(name).cloned()
-    }
-
-    pub fn custom(&self, client: &str) -> bool {
-        self.custom.contains(client)
-    }
-
-    pub fn declare_namespace(&mut self, client: &str, namespace: &str) {
-        if client.is_empty() || namespace.is_empty() {
-            return;
-        }
-        self.native
-            .entry(client.to_string())
-            .or_insert_with(|| namespace.to_string());
-    }
-
-    pub fn declared(&self, name: &str) -> bool {
-        if name.is_empty() {
-            return false;
-        }
-        self.to_wire.contains_key(name) || self.native.contains_key(name)
-    }
-
-    pub fn namespace(&self, name: &str) -> Option<String> {
-        if name.is_empty() || self.native.is_empty() {
-            return None;
-        }
-        if let Some(namespace) = self.native.get(name) {
-            return Some(namespace.clone());
-        }
-        let (client, _) = self.resolve(name);
-        self.native.get(&client).cloned()
     }
 
     pub fn add(&mut self, client: &str, wire: &str) {
@@ -251,58 +169,6 @@ pub fn fold_tool_name(name: &str) -> String {
         .collect()
 }
 
-/// Lists the Responses custom tools a request declared.
-pub fn custom_tool_names(payload: &Value, protocol: crate::protocol::Protocol) -> Vec<String> {
-    if protocol != crate::protocol::Protocol::Responses {
-        return Vec::new();
-    }
-    let mut names = Vec::new();
-    for raw in slice_at(payload, &["tools"]) {
-        if string_of(&raw, "type") != "custom" {
-            continue;
-        }
-        let name = string_at(&raw, &["name"]);
-        if !name.is_empty() {
-            names.push(name);
-        }
-    }
-    names
-}
-
-/// Lists the namespace each client tool was declared under in a Responses
-/// request. Codex wraps its native tools in a `type: "namespace"` entry; a
-/// cross-protocol bridge drops the wrapper, so the map lets responses carry
-/// the namespace back on every call.
-pub fn client_tool_namespaces(
-    payload: &Value,
-    protocol: crate::protocol::Protocol,
-) -> BTreeMap<String, String> {
-    let mut namespaces = BTreeMap::new();
-    if protocol != crate::protocol::Protocol::Responses {
-        return namespaces;
-    }
-    for raw in slice_at(payload, &["tools"]) {
-        if string_of(&raw, "type") != "namespace" {
-            continue;
-        }
-        let namespace = string_at(&raw, &["name"]);
-        if namespace.is_empty() {
-            continue;
-        }
-        for inner in slice_at(&raw, &["tools"]) {
-            match string_of(&inner, "type").as_str() {
-                "" | "function" | "custom" => {}
-                _ => continue,
-            }
-            let name = string_at(&inner, &["name"]);
-            if !name.is_empty() {
-                namespaces.entry(name).or_insert_with(|| namespace.clone());
-            }
-        }
-    }
-    namespaces
-}
-
 /// Builds the opaque wire name for one client tool.
 pub fn client_tool_wire_name(name: &str, used: &mut BTreeSet<String>) -> String {
     let digest = Sha256::digest(name.as_bytes());
@@ -331,60 +197,4 @@ pub fn client_tool_wire_name(name: &str, used: &mut BTreeSet<String>) -> String 
         }
         suffix += 1;
     }
-}
-
-pub fn shape_cache_key(model: &str, body: &Value) -> String {
-    let encoded = serde_json::to_vec(body).unwrap_or_default();
-    let digest = Sha256::digest(&encoded);
-    format!("{model}:{}", hex::encode(&digest[..8]))
-}
-
-pub fn tool_payload_has_custom(payload: &Value) -> bool {
-    for raw in slice_at(payload, &["tools"]) {
-        if string_of(&raw, "type") == "custom" {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn first_tool_name(payload: &Value) -> String {
-    for raw in slice_at(payload, &["tools"]) {
-        let name = string_of(&raw, "name");
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    String::new()
-}
-
-pub fn json_tool_argument(value: &Value) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
-}
-
-pub fn is_json_object(text: &str) -> bool {
-    serde_json::from_str::<Value>(text)
-        .map(|value| value.is_object())
-        .unwrap_or(false)
-}
-
-pub fn normalize_argument_json(text: &str) -> String {
-    if text.trim().is_empty() {
-        return "{}".into();
-    }
-    match serde_json::from_str::<Value>(text) {
-        Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| text.to_string()),
-        Err(_) => text.to_string(),
-    }
-}
-
-pub fn tool_names(payload: &Value) -> Vec<String> {
-    let mut names = Vec::new();
-    for raw in slice_at(payload, &["tools"]) {
-        let name = string_of(&raw, "name");
-        if !name.is_empty() {
-            names.push(name);
-        }
-    }
-    names
 }

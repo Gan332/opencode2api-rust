@@ -134,20 +134,6 @@ pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<Bridge
                         arguments_json: string_of(&raw, "arguments"),
                         ..Default::default()
                     }),
-                    "custom_tool_call" => response.tools.push(BridgeBlock {
-                        kind: "tool_call".into(),
-                        id: jsonutil::first_string(&[
-                            string_of(&raw, "call_id"),
-                            string_of(&raw, "id"),
-                        ]),
-                        name: string_of(&raw, "name"),
-                        arguments_json: crate::protocol::content::custom_tool_call_arguments(
-                            raw.as_object()
-                                .and_then(|map| map.get("input"))
-                                .unwrap_or(&Value::Null),
-                        ),
-                        ..Default::default()
-                    }),
                     other => bail!("Responses response has unsupported output item type {other:?}"),
                 }
             }
@@ -260,32 +246,11 @@ pub fn encode_bridge_response(
             }
             for tool in &response.tools {
                 let (name, arguments) = resolve_tool_call(renames, tool);
-                let namespace = renames
-                    .namespace(&name)
-                    .map(|namespace| {
-                        format!(
-                            "\"namespace\":{},",
-                            serde_json::to_string(&namespace).unwrap_or_else(|_| "\"\"".into())
-                        )
-                    })
-                    .unwrap_or_default();
-                if renames.is_custom(&tool.name) {
-                    output.push(jsonutil::parse_json_or_string(&format!(
-                        "{{\"id\":{},\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},{} \"input\":{}}}",
-                        serde_json::to_string(&identity::random_id("ctc", 12)).unwrap_or_else(|_| "\"\"".into()),
-                        serde_json::to_string(&tool.id).unwrap_or_else(|_| "\"\"".into()),
-                        serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into()),
-                        namespace,
-                        serde_json::to_string(&freeform_tool_input(&arguments)).unwrap_or_else(|_| "\"\"".into())
-                    )));
-                    continue;
-                }
                 output.push(jsonutil::parse_json_or_string(&format!(
-                    "{{\"id\":{},\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},{} \"arguments\":{}}}",
+                    "{{\"id\":{},\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},\"arguments\":{}}}",
                     serde_json::to_string(&identity::random_id("fc", 12)).unwrap_or_else(|_| "\"\"".into()),
                     serde_json::to_string(&tool.id).unwrap_or_else(|_| "\"\"".into()),
                     serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into()),
-                    namespace,
                     serde_json::to_string(&arguments).unwrap_or_else(|_| "\"{}\"".into())
                 )));
             }
@@ -351,16 +316,7 @@ pub fn encode_bridge_response(
 }
 
 fn resolve_tool_call(renames: &ToolRenames, tool: &BridgeBlock) -> (String, String) {
-    let mut arguments = bridge_arguments_json(tool);
-    let (name, _) = renames.resolve(&tool.name);
-    if let Some(transform) = renames.argument_transform(&tool.name) {
-        if let Ok(rewritten) = transform(&arguments) {
-            if !rewritten.is_empty() {
-                arguments = rewritten;
-            }
-        }
-    }
-    (name, arguments)
+    (renames.resolve(&tool.name).0, bridge_arguments_json(tool))
 }
 
 pub fn decode_openai_usage(usage: Option<&JMap>) -> Usage {
@@ -548,7 +504,7 @@ pub fn may_carry_tool_name(body: &[u8]) -> bool {
 }
 
 pub fn rename_response_tool(body: &[u8], protocol: Protocol, renames: &ToolRenames) -> Vec<u8> {
-    if renames.noop() || body.is_empty() || !may_carry_tool_name(body) {
+    if renames.empty() || body.is_empty() || !may_carry_tool_name(body) {
         return body.to_vec();
     }
     let Ok(mut payload) = serde_json::from_slice::<JMap>(body) else {
@@ -560,24 +516,6 @@ pub fn rename_response_tool(body: &[u8], protocol: Protocol, renames: &ToolRenam
     serde_json::to_vec(&payload).unwrap_or_else(|_| body.to_vec())
 }
 
-pub fn freeform_tool_input(arguments: &str) -> String {
-    if arguments.is_empty() {
-        return String::new();
-    }
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(arguments) else {
-        return arguments.to_string();
-    };
-    if fields.len() != 1 {
-        return arguments.to_string();
-    }
-    for value in fields.values() {
-        if let Some(text) = value.as_str() {
-            return text.to_string();
-        }
-    }
-    arguments.to_string()
-}
-
 pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &ToolRenames) -> bool {
     fn rename(container: &mut JMap, renames: &ToolRenames) -> bool {
         let Some(name) = container
@@ -587,65 +525,19 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
         else {
             return false;
         };
-        let mut changed = false;
-        if let Some(transform) = renames.argument_transform(&name) {
-            if let Some(arguments) = container.get("arguments").and_then(Value::as_str) {
-                if let Ok(rewritten) = transform(arguments) {
-                    if rewritten != arguments {
-                        container.insert("arguments".into(), Value::String(rewritten));
-                        changed = true;
-                    }
-                }
-            }
-        }
         let (client, renamed) = renames.resolve(&name);
-        if renamed {
-            container.insert("name".into(), Value::String(client));
-            changed = true;
+        if !renamed {
+            return false;
         }
-        changed
+        container.insert("name".into(), Value::String(client));
+        true
     }
 
     fn rename_item(item: &mut JMap, renames: &ToolRenames) -> bool {
         match item.get("type").and_then(Value::as_str).unwrap_or_default() {
-            "function_call" => {
-                let renamed = rename(item, renames);
-                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                    if renames.is_custom(name) {
-                        let input = freeform_tool_input(
-                            item.get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default(),
-                        );
-                        item.insert("input".into(), Value::String(input));
-                        item.remove("arguments");
-                        item.insert("type".into(), Value::String("custom_tool_call".into()));
-                        stamp_tool_namespace(item, renames);
-                        return true;
-                    }
-                }
-                stamp_tool_namespace(item, renames) || renamed
-            }
-            "custom_tool_call" => {
-                let renamed = rename(item, renames);
-                stamp_tool_namespace(item, renames) || renamed
-            }
+            "function_call" | "custom_tool_call" => rename(item, renames),
             _ => false,
         }
-    }
-
-    fn stamp_tool_namespace(item: &mut JMap, renames: &ToolRenames) -> bool {
-        let Some(name) = item.get("name").and_then(Value::as_str).map(str::to_string) else {
-            return false;
-        };
-        let Some(namespace) = renames.namespace(&name) else {
-            return false;
-        };
-        if item.get("namespace").and_then(Value::as_str) == Some(namespace.as_str()) {
-            return false;
-        }
-        item.insert("namespace".into(), Value::String(namespace));
-        true
     }
 
     fn rename_call_list(container: &mut JMap, renames: &ToolRenames) -> bool {

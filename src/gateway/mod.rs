@@ -13,7 +13,6 @@ pub mod probe;
 pub mod proxy_check;
 pub mod sse;
 pub mod title;
-pub mod tooladapt;
 pub mod toolshape;
 pub mod upstream;
 
@@ -25,7 +24,7 @@ use crate::models::{AvailabilityRegistry, ModelCatalog, PricingRegistry, RouteDi
 use crate::protocol::model::rename_response_model;
 use crate::protocol::request::{forced_effort, prepare_request};
 use crate::protocol::response::{convert_response, rename_response_tool, response_usage};
-use crate::protocol::tools::{client_tool_namespaces, custom_tool_names, ToolRenames};
+use crate::protocol::tools::ToolRenames;
 use crate::protocol::{Protocol, Usage};
 use crate::rotation::{Attempt, Manager};
 use crate::telemetry::{Metrics, RequestMeta, UpstreamAttempt};
@@ -1343,12 +1342,8 @@ async fn attempt(
     payload.insert("model".into(), Value::String(target.model.clone()));
     let title_request = title::is_title_generation_request(payload);
     let stream = crate::jsonutil::get_bool(payload, "stream");
-    let namespaces = client_tool_namespaces(&Value::Object(payload.clone()), external);
     let mut prepared = prepare_request(external, target.protocol, payload, &target.base_url)?;
     let mut renames = ToolRenames::new();
-    for name in custom_tool_names(&Value::Object(payload.clone()), external) {
-        renames.mark_custom(&name);
-    }
     let mut forced_stream = false;
     if gateway.catalog.is_free_model(model) || target.anonymous {
         let v1 = upstream::is_v1_upstream(&target.base_url);
@@ -1362,9 +1357,6 @@ async fn attempt(
             renames = shaped;
         }
         forced_stream = !stream;
-    }
-    for (name, namespace) in &namespaces {
-        renames.declare_namespace(name, namespace);
     }
     let v1 = upstream::is_v1_upstream(&target.base_url);
     let body = if (gateway.catalog.is_free_model(model) || target.anonymous)

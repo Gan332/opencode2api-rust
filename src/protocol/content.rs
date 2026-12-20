@@ -554,7 +554,7 @@ pub fn decode_responses_tool_choice(value: &Value) -> BridgeToolChoice {
         };
     }
     match string_of(value, "type").as_str() {
-        "function" | "custom" => BridgeToolChoice {
+        "function" => BridgeToolChoice {
             mode: "named".into(),
             name: string_of(value, "name"),
         },
@@ -626,14 +626,6 @@ pub fn encode_anthropic_tool_choice(choice: &BridgeToolChoice) -> Value {
         "auto" => Value::String("auto".into()),
         _ => Value::Null,
     }
-}
-
-pub fn custom_tool_schema(name: &str) -> Value {
-    jsonutil::parse_json_or_string(&format!(
-        "{{\"type\":\"object\",\"properties\":{{\"input\":{{\"type\":\"string\",\"description\":{}}}}},\"required\":[\"input\"],\"additionalProperties\":false}}",
-        serde_json::to_string(&format!("The complete freeform input for {name}."))
-            .unwrap_or_else(|_| "\"\"".into())
-    ))
 }
 
 pub fn custom_tool_call_arguments(input: &Value) -> String {

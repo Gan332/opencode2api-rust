@@ -82,6 +82,7 @@ async fn run_stream(
     let mut encoder = BridgeStreamEncoder::new(to, &model, &renames);
     let mut acc = ResumeAccumulator::default();
     let mut resumes = 0usize;
+    let mut finish_seen = false;
     let mut overlap_tail = String::new();
     let mut overlap_buffer = String::new();
     let mut overlap_pending = false;
@@ -150,6 +151,9 @@ async fn run_stream(
                             }
                             continue;
                         }
+                        if event.kind == "finish" {
+                            finish_seen = true;
+                        }
                         accumulate(&mut acc, &event);
                         let terminal = event.kind == "done" || event.kind == "error";
                         if encoder.emit(&event).is_err() {
@@ -197,8 +201,8 @@ async fn run_stream(
         }
         if let Some(resumer) = resumer.as_ref() {
             let resumable = from == Protocol::Chat
-                && to == Protocol::Chat
                 && resumes < max_resumes
+                && !finish_seen
                 && !acc.tool_seen
                 && !acc.partial_too_large
                 && (!acc.text.is_empty() || !acc.reasoning.is_empty());
@@ -223,7 +227,9 @@ async fn run_stream(
                 error_type: "upstream_error".into(),
                 ..Default::default()
             });
-        } else if encoder.finish().is_err() {
+        } else if finish_seen {
+            let _ = encoder.finish();
+        } else {
             let _ = encoder.emit(&BridgeStreamEvent {
                 kind: "error".into(),
                 error: "upstream SSE stream ended before a terminal event".into(),

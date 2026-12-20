@@ -183,7 +183,7 @@ OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认�
 | --- | --- | --- |
 | `retry.max_attempts` | `3` | Key 重试循环预算；匿名与轮转有各自选择规则。 |
 | `retry.timeout_seconds` | `300` | 首段推理预算，含流式消费；显式启用的续传段使用独立预算。 |
-| `retry.stream_resume_enabled` | `false` | 尽力续传意外中断的匿名 Chat → Chat 文本流；工具调用、客户端取消、上游错误事件或不支持的流结构后不续传。 |
+| `retry.stream_resume_enabled` | `false` | 尽力续传意外中断的匿名 Chat 上游文本流（Chat、Responses、Anthropic 客户端）；工具调用、客户端取消、上游错误事件或不支持的流结构后不续传。 |
 | `retry.stream_resume_max_attempts` | `1` | 每个流最多续传段数，范围 `1`–`10`；每段必须送出新内容才可再次续传。 |
 | `retry.stream_resume_timeout` | `60` | 每个续传段的总秒数，含出口获取、请求与正文消费，范围 `1`–`86400`。 |
 | `performance.attempt_timeout_seconds` | `0` | 可选的较短单次尝试上限；零沿用请求超时。 |

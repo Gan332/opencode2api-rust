@@ -1502,7 +1502,6 @@ async fn attempt(
                 && target.anonymous
                 && target.tier == Tier::Zen
                 && target.protocol == Protocol::Chat
-                && external == Protocol::Chat
             {
                 Some(Arc::new(continuation::GatewayStreamResumer::new(
                     gateway.clone(),

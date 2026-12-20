@@ -183,7 +183,7 @@ OAuth routes follow separate rules: the selected OAuth tier owns the request, us
 | --- | --- | --- |
 | `retry.max_attempts` | `3` | Retry budget for keyed loops; anonymous and rotation paths have their own selection rules. |
 | `retry.timeout_seconds` | `300` | Initial inference budget, including stream consumption. Opt-in continuation segments have their own budget. |
-| `retry.stream_resume_enabled` | `false` | Best-effort continuation of interrupted anonymous Chat-to-Chat text streams only; never retries after tool calls, client cancellation, upstream error events, or unsupported stream shapes. |
+| `retry.stream_resume_enabled` | `false` | Best-effort continuation of interrupted anonymous Chat-upstream text streams for Chat, Responses, and Anthropic clients; never retries after tool calls, client cancellation, upstream error events, or unsupported stream shapes. |
 | `retry.stream_resume_max_attempts` | `1` | Maximum continuation segments per stream, from `1` to `10`. Each segment must deliver new output before another continuation is allowed. |
 | `retry.stream_resume_timeout` | `60` | Total seconds per continuation segment, including acquisition, request, and body consumption; from `1` to `86400`. |
 | `performance.attempt_timeout_seconds` | `0` | Optional shorter attempt bound; zero leaves the request timeout. |

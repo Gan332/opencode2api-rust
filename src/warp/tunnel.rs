@@ -31,6 +31,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 const MTU: usize = 1280;
 const TCP_RX_BUFFER: usize = 512 * 1024;
 const TCP_TX_BUFFER: usize = 256 * 1024;
+const SOCKS_REPLY_SUCCEEDED: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+const SOCKS_REPLY_GENERAL_FAILURE: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+const SOCKS_REPLY_HOST_UNREACHABLE: [u8; 10] = [5, 4, 0, 1, 0, 0, 0, 0, 0, 0];
 const TIMER_INTERVAL: StdDuration = StdDuration::from_millis(100);
 #[cfg(not(unix))]
 const TICK: StdDuration = StdDuration::from_millis(2);
@@ -228,6 +231,8 @@ pub struct Tunnel {
     notifier: Notifier,
     alive: Arc<AtomicBool>,
     socks_addr: SocketAddr,
+    accepts_v4: bool,
+    accepts_v6: bool,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -240,6 +245,8 @@ impl Tunnel {
         source: Option<Ipv6Addr>,
         initial_peer: SocketAddr,
     ) -> Result<Arc<Self>> {
+        let accepts_v4 = local_v4.is_some();
+        let accepts_v6 = local_v6.is_some();
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|error| anyhow!("bind WARP SOCKS5 listener: {error}"))?;
         listener
@@ -294,6 +301,8 @@ impl Tunnel {
             notifier,
             alive,
             socks_addr,
+            accepts_v4,
+            accepts_v6,
             join: Mutex::new(Some(join)),
         });
         let weak = Arc::downgrade(&tunnel);
@@ -311,6 +320,13 @@ impl Tunnel {
 
     pub fn socks_url(&self) -> String {
         format!("socks5h://{}", self.socks_addr)
+    }
+
+    fn accepts(&self, address: IpAddr) -> bool {
+        match address {
+            IpAddr::V4(_) => self.accepts_v4,
+            IpAddr::V6(_) => self.accepts_v6,
+        }
     }
 
     pub fn set_endpoint(&self, address: SocketAddr) {
@@ -331,6 +347,9 @@ impl Tunnel {
     }
 
     pub async fn dial(&self, address: SocketAddr) -> Result<WarpStream> {
+        if !self.accepts(address.ip()) {
+            bail!("WARP stack does not support {address}");
+        }
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.commands
             .send(Command::Dial {
@@ -863,43 +882,71 @@ async fn handle_socks(mut client: tokio::net::TcpStream, tunnel: Arc<Tunnel>) ->
     if request[0] != 5 || request[1] != 1 {
         bail!("unsupported SOCKS command");
     }
-    let address = match request[3] {
+    enum SocksTarget {
+        Address(IpAddr),
+        Domain(String),
+    }
+    let target = match request[3] {
         1 => {
             let mut octets = [0u8; 4];
             client.read_exact(&mut octets).await?;
-            IpAddr::V4(Ipv4Addr::from(octets))
+            SocksTarget::Address(IpAddr::V4(Ipv4Addr::from(octets)))
         }
         3 => {
             let mut length = [0u8; 1];
             client.read_exact(&mut length).await?;
             let mut name = vec![0u8; length[0] as usize];
             client.read_exact(&mut name).await?;
-            let name = String::from_utf8_lossy(&name).to_string();
-            let mut port = [0u8; 2];
-            client.read_exact(&mut port).await?;
-            let port = u16::from_be_bytes(port);
-            let mut resolved = tokio::net::lookup_host((name.as_str(), port)).await?;
-            let address = resolved
-                .next()
-                .ok_or_else(|| anyhow!("resolve SOCKS5 target"))?;
-            client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            let mut remote = tunnel.dial(address).await?;
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
-            return Ok(());
+            SocksTarget::Domain(String::from_utf8_lossy(&name).to_string())
         }
         4 => {
             let mut octets = [0u8; 16];
             client.read_exact(&mut octets).await?;
-            IpAddr::V6(Ipv6Addr::from(octets))
+            SocksTarget::Address(IpAddr::V6(Ipv6Addr::from(octets)))
         }
         _ => bail!("unsupported SOCKS address type"),
     };
     let mut port = [0u8; 2];
     client.read_exact(&mut port).await?;
     let port = u16::from_be_bytes(port);
-    let target = SocketAddr::new(address, port);
-    let mut remote = tunnel.dial(target).await?;
-    client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let addresses: Vec<SocketAddr> = match target {
+        SocksTarget::Address(address) => {
+            if tunnel.accepts(address) {
+                vec![SocketAddr::new(address, port)]
+            } else {
+                Vec::new()
+            }
+        }
+        SocksTarget::Domain(name) => match tokio::net::lookup_host((name.as_str(), port)).await {
+            Ok(resolved) => resolved
+                .filter(|address| tunnel.accepts(address.ip()))
+                .collect(),
+            Err(error) => {
+                let _ = client.write_all(&SOCKS_REPLY_HOST_UNREACHABLE).await;
+                return Err(error.into());
+            }
+        },
+    };
+    if addresses.is_empty() {
+        let _ = client.write_all(&SOCKS_REPLY_HOST_UNREACHABLE).await;
+        bail!("no WARP-compatible address for SOCKS5 target");
+    }
+    let mut last_error = None;
+    let mut remote = None;
+    for address in addresses {
+        match tunnel.dial(address).await {
+            Ok(stream) => {
+                remote = Some(stream);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let Some(mut remote) = remote else {
+        let _ = client.write_all(&SOCKS_REPLY_GENERAL_FAILURE).await;
+        return Err(last_error.unwrap_or_else(|| anyhow!("could not dial SOCKS5 target")));
+    };
+    client.write_all(&SOCKS_REPLY_SUCCEEDED).await?;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
     Ok(())
 }

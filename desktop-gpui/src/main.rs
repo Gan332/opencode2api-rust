@@ -1,6 +1,7 @@
 extern crate gpui_kit as gpui;
 
 use std::process::Command;
+use std::time::Duration;
 
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Input, InputState, TextareaState};
@@ -561,6 +562,7 @@ struct DesktopApp {
     oauth_confirm_disconnect: Option<String>,
     account_user_input: Entity<InputState>,
     account_password_input: Entity<InputState>,
+    poll_started: bool,
 }
 
 impl DesktopApp {
@@ -629,7 +631,80 @@ impl DesktopApp {
             oauth_confirm_disconnect: None,
             account_user_input,
             account_password_input,
+            poll_started: false,
         }
+    }
+
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        if self.poll_started {
+            return;
+        }
+        self.poll_started = true;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let Some(entity) = this.upgrade() else {
+                    break;
+                };
+                let Some((client, page)) = entity.read_with(cx, |app, _| {
+                    if app.session.is_none() {
+                        return None;
+                    }
+                    match app.page {
+                        Page::Overview | Page::Diagnostics => {
+                            app.session.clone().map(|client| (client, app.page))
+                        }
+                        _ => None,
+                    }
+                }) else {
+                    continue;
+                };
+                match page {
+                    Page::Overview => {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { client.get("/api/monitor") })
+                            .await;
+                        if let Ok(value) = result {
+                            let _ = entity.update(cx, |app, cx| {
+                                if app.session.is_some() && app.page == Page::Overview {
+                                    app.overview = Some(value);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
+                    Page::Diagnostics => {
+                        let (debug_result, logs_result) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let debug = client.get("/api/debug/models");
+                                let logs = client.get("/api/logs");
+                                (debug, logs)
+                            })
+                            .await;
+                        let _ = entity.update(cx, |app, cx| {
+                            if app.session.is_some() && app.page == Page::Diagnostics {
+                                let mut changed = false;
+                                if let Ok(value) = debug_result {
+                                    app.debug_data = Some(value);
+                                    changed = true;
+                                }
+                                if let Ok(value) = logs_result {
+                                    app.logs = Some(value);
+                                    changed = true;
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+        task.detach();
     }
 
     fn client(&self) -> Option<ApiClient> {
@@ -705,6 +780,7 @@ impl DesktopApp {
                 self.password_input
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.refresh(window, cx);
+                self.start_polling(cx);
             }
             Err(err) => {
                 self.set_notice(login_error(&err), true);

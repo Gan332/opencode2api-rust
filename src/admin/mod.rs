@@ -794,7 +794,7 @@ async fn monitor_snapshot(State(server): State<Arc<Server>>, headers: HeaderMap)
     let metrics = server.monitor.snapshot();
     let usage = metrics.usage.clone();
     let upstream = metrics.upstream.clone();
-    json_response(
+    no_store(json_response(
         StatusCode::OK,
         &json!({
             "version": crate::buildinfo::VERSION,
@@ -804,7 +804,7 @@ async fn monitor_snapshot(State(server): State<Arc<Server>>, headers: HeaderMap)
             "resources": server.manager.resources(),
         }),
         "",
-    )
+    ))
 }
 
 async fn debug_models(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {

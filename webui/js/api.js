@@ -30,7 +30,7 @@ export async function api(path, options = {}) {
   if (options.body) headers["Content-Type"] = "application/json";
   if (csrf && !["GET", "HEAD"].includes((options.method || "GET").toUpperCase()))
     headers["X-CSRF-Token"] = csrf;
-  const response = await fetch(path, { ...options, headers });
+  const response = await fetch(path, { ...options, cache: "no-store", headers });
   const data = response.status === 204 ? null : await response.json().catch(() => ({}));
   // A response from a previous login must not reveal data or invalidate the
   // new session after the operator logs out and signs in again.

@@ -28,7 +28,9 @@ use crate::protocol::response::{convert_response, rename_response_tool, response
 use crate::protocol::tools::{client_tool_namespaces, custom_tool_names, ToolRenames};
 use crate::protocol::{Protocol, Usage};
 use crate::rotation::{Attempt, Manager};
-use crate::telemetry::{Metrics, RequestMeta, UpstreamAttempt};
+use crate::telemetry::{
+    ActiveRequestGuard, ActiveStreamGuard, Metrics, RequestMeta, UpstreamAttempt,
+};
 use anyhow::{anyhow, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -36,12 +38,14 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
@@ -374,6 +378,10 @@ impl RuntimeController {
             .route("/v1/responses", post(handle_responses))
             .route("/v1/messages", post(handle_anthropic))
             .route("/v1/systemone", post(handle_systemone))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                track_active,
+            ))
             .route("/healthz", get(handle_health))
             .with_state(state)
     }
@@ -816,6 +824,65 @@ fn authorize(
         ));
     }
     Ok(config::fingerprint(&matched))
+}
+
+/// Holds the active-request guard while a response body is still being sent.
+struct ActiveStreamBody<S> {
+    inner: Pin<Box<S>>,
+    request_guard: Option<ActiveRequestGuard>,
+    stream_guard: Option<ActiveStreamGuard>,
+}
+
+impl<S: Stream> Stream for ActiveStreamBody<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let next = self.inner.as_mut().poll_next(cx);
+        if matches!(next, Poll::Ready(None)) {
+            self.request_guard = None;
+            self.stream_guard = None;
+        }
+        next
+    }
+}
+
+/// Tracks gateway concurrency from the moment a request arrives until its
+/// response body finishes. SSE bodies additionally count as active streams.
+async fn track_active(
+    State(state): State<RuntimeState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(gateway) = state.gateway() else {
+        return next.run(request).await;
+    };
+    let request_guard = gateway.monitor.track_request();
+    let response = next.run(request).await;
+    let is_stream = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        })
+        .unwrap_or(false);
+    if !is_stream {
+        drop(request_guard);
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let stream_guard = gateway.monitor.track_stream();
+    let tracked = ActiveStreamBody {
+        inner: Box::pin(body.into_data_stream()),
+        request_guard: Some(request_guard),
+        stream_guard: Some(stream_guard),
+    };
+    Response::from_parts(parts, Body::from_stream(tracked))
 }
 
 async fn handle_health(State(state): State<RuntimeState>) -> Response {

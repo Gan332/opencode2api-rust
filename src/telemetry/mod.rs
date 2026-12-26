@@ -317,6 +317,24 @@ pub fn monitor() -> Arc<Metrics> {
     Arc::new(Metrics::new())
 }
 
+/// Keeps `active_requests` incremented until the tracked response is finished.
+pub struct ActiveRequestGuard(Arc<Metrics>);
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.0.end_request();
+    }
+}
+
+/// Keeps `active_streams` incremented until the tracked SSE body ends or is dropped.
+pub struct ActiveStreamGuard(Arc<Metrics>);
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.end_stream();
+    }
+}
+
 impl Metrics {
     pub fn new() -> Self {
         let now = OffsetDateTime::now_utc();
@@ -353,6 +371,16 @@ impl Metrics {
 
     pub fn end_stream(&self) {
         self.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn track_request(self: &Arc<Self>) -> ActiveRequestGuard {
+        self.begin_request();
+        ActiveRequestGuard(Arc::clone(self))
+    }
+
+    pub fn track_stream(self: &Arc<Self>) -> ActiveStreamGuard {
+        self.begin_stream();
+        ActiveStreamGuard(Arc::clone(self))
     }
 
     pub fn record(&self, endpoint: &str, status: u16, duration: Duration, meta: &RequestMeta) {

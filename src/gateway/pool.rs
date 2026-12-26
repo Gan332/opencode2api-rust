@@ -76,7 +76,10 @@ impl ProxyTransports {
             let mut builder = Client::builder()
                 .connect_timeout(connect)
                 .timeout(timeout)
-                .pool_max_idle_per_host(idle);
+                .pool_max_idle_per_host(idle)
+                .pool_idle_timeout(Duration::from_secs(
+                    cfg.performance.idle_conn_timeout_seconds.max(1) as u64,
+                ));
             if !direct && !clean.is_empty() {
                 if let Ok(proxy) = reqwest::Proxy::all(&clean) {
                     builder = builder.proxy(proxy);

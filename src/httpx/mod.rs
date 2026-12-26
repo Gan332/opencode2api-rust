@@ -375,7 +375,7 @@ impl Transport {
         }
         stream.flush().await?;
 
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::with_capacity(64 * 1024, stream);
         let result = if self.options.response_header_timeout.is_zero() {
             read_response_head(&mut reader).await
         } else {

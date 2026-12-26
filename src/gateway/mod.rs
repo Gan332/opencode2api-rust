@@ -198,6 +198,9 @@ impl Gateway {
                 self.cfg.retry.timeout_seconds.max(1) as u64,
             )))
             .pool_max_idle_per_host(self.cfg.performance.max_idle_conns_per_host.max(1) as usize)
+            .pool_idle_timeout(Duration::from_secs(
+                self.cfg.performance.idle_conn_timeout_seconds.max(1) as u64,
+            ))
             .proxy(proxy)
             .build()
             .map_err(|error| anyhow!("build WARP HTTP client: {error}"))?;
@@ -205,6 +208,24 @@ impl Gateway {
             .lock()
             .insert(proxy_url.to_string(), client.clone());
         Ok(client)
+    }
+
+    pub fn proxy_bun_transport(&self, proxy_url: &str) -> Result<Arc<crate::httpx::Transport>> {
+        if let Some(transport) = self.proxy_bun.lock().get(proxy_url) {
+            return Ok(transport.clone());
+        }
+        let proxy = url::Url::parse(proxy_url)
+            .map_err(|error| anyhow!("parse WARP SOCKS5 proxy URL: {error}"))?;
+        let transport = Arc::new(pool::build_bun_transport(&self.cfg, Some(proxy))?);
+        let mut transports = self.proxy_bun.lock();
+        if let Some(existing) = transports.get(proxy_url) {
+            return Ok(existing.clone());
+        }
+        if transports.len() >= 64 {
+            transports.clear();
+        }
+        transports.insert(proxy_url.to_string(), transport.clone());
+        Ok(transport)
     }
 }
 
@@ -322,6 +343,9 @@ impl RuntimeController {
             ))
             .timeout(attempt_timeout)
             .pool_max_idle_per_host(cfg.performance.max_idle_conns_per_host.max(1) as usize)
+            .pool_idle_timeout(Duration::from_secs(
+                cfg.performance.idle_conn_timeout_seconds.max(1) as u64,
+            ))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let bun_direct = Arc::new(pool::build_bun_transport(cfg, None)?);
@@ -333,6 +357,7 @@ impl RuntimeController {
             client,
             bun_direct,
             proxy_clients: parking_lot::Mutex::new(HashMap::new()),
+            proxy_bun: parking_lot::Mutex::new(HashMap::new()),
             warp,
             transports,
             anonymous,
@@ -1157,7 +1182,8 @@ async fn send_prepared(
                 .ok_or_else(|| anyhow!("the anonymous exit has no Bun transport"))?;
             transport.execute(request).await?
         } else if let Some(proxy) = egress.proxy.as_ref() {
-            pool::build_bun_transport(&gateway.cfg, Some(proxy.clone()))?
+            gateway
+                .proxy_bun_transport(proxy.as_str())?
                 .execute(request)
                 .await?
         } else {

@@ -9,7 +9,7 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use parking_lot::Mutex;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
@@ -409,8 +409,30 @@ impl UdpEndpoints {
 fn bind_udp(address: SocketAddr) -> Option<UdpSocket> {
     let socket = UdpSocket::bind(address).ok()?;
     socket.set_nonblocking(true).ok()?;
+    tune_udp_socket(&socket);
     Some(socket)
 }
+
+#[cfg(unix)]
+fn tune_udp_socket(socket: &UdpSocket) {
+    use std::os::unix::io::AsRawFd;
+    const BUFFER: libc::c_int = 4 * 1024 * 1024;
+    let fd = socket.as_raw_fd();
+    for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                &BUFFER as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tune_udp_socket(_socket: &UdpSocket) {}
 
 impl Notifier {
     fn wait(&self, udp: &UdpEndpoints, timeout: StdDuration) {
@@ -594,7 +616,11 @@ impl Device for WarpTunnelDevice {
         capabilities.medium = Medium::Ip;
         capabilities.max_transmission_unit = MTU;
         capabilities.max_burst_size = None;
-        capabilities.checksum = ChecksumCapabilities::default();
+        capabilities.checksum.ipv4 = Checksum::Tx;
+        capabilities.checksum.udp = Checksum::Tx;
+        capabilities.checksum.tcp = Checksum::Tx;
+        capabilities.checksum.icmpv4 = Checksum::Tx;
+        capabilities.checksum.icmpv6 = Checksum::Tx;
         capabilities
     }
 }
@@ -884,7 +910,13 @@ async fn handle_socks(mut client: tokio::net::TcpStream, tunnel: Arc<Tunnel>) ->
                 .ok_or_else(|| anyhow!("resolve SOCKS5 target"))?;
             client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             let mut remote = tunnel.dial(address).await?;
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+            let _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut client,
+                &mut remote,
+                64 * 1024,
+                64 * 1024,
+            )
+            .await;
             return Ok(());
         }
         4 => {
@@ -900,7 +932,9 @@ async fn handle_socks(mut client: tokio::net::TcpStream, tunnel: Arc<Tunnel>) ->
     let target = SocketAddr::new(address, port);
     let mut remote = tunnel.dial(target).await?;
     client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    let _ =
+        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, 64 * 1024, 64 * 1024)
+            .await;
     Ok(())
 }
 

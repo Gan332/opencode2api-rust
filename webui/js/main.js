@@ -42,9 +42,12 @@ function openPage(id) {
   if (!page) return;
   current?.hide?.();
   history.replaceState(null, "", `#${id}`);
-  $$(".nav-item").forEach((button) =>
-    button.classList.toggle("active", button.dataset.page === id),
-  );
+  $$(".nav-item").forEach((button) => {
+    const active = button.dataset.page === id;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
   $$(".page").forEach((node) => node.classList.toggle("hidden", node.id !== `page-${id}`));
   renderPageHeader(page);
   current = page;
@@ -68,10 +71,10 @@ function showLogin() {
 
 async function enterConsole(session) {
   setCsrf(session.csrf_token);
-  $("#login").classList.add("hidden");
-  $("#app").classList.remove("hidden");
   await loadConfig();
   await Promise.all([refreshMonitor(), loadDebugModels()]);
+  $("#login").classList.add("hidden");
+  $("#app").classList.remove("hidden");
   clearInterval(monitorTimer);
   monitorTimer = setInterval(refreshMonitor, 3000);
   logstream.connect();
@@ -105,10 +108,18 @@ $$(".nav-item").forEach((button) => {
   button.addEventListener("click", () => openPage(button.dataset.page));
 });
 
-$("#refresh-now").addEventListener("click", async () => {
-  await Promise.all([refreshMonitor(), loadConfig(), loadDebugModels()]);
-  await current?.refresh?.();
-  toast(i18n.t("状态已刷新", "toast.refreshed"));
+$("#refresh-now").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await Promise.all([refreshMonitor(), loadConfig(), loadDebugModels()]);
+    await current?.refresh?.();
+    toast(i18n.t("状态已刷新", "toast.refreshed"));
+  } catch (error) {
+    toast(error.message || i18n.t("刷新失败", "toast.refreshFailed"), true);
+  } finally {
+    button.disabled = false;
+  }
 });
 
 $("#logout").addEventListener("click", async () => {
@@ -121,7 +132,9 @@ $("#logout").addEventListener("click", async () => {
 
 $("#login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  const submit = event.currentTarget.querySelector("button[type='submit']");
   $("#login-error").textContent = "";
+  submit.disabled = true;
   try {
     const session = await api("/api/auth/login", {
       method: "POST",
@@ -131,7 +144,13 @@ $("#login-form").addEventListener("submit", async (event) => {
     await enterConsole(session);
   } catch (error) {
     $("#login-error").textContent = error.message;
+  } finally {
+    submit.disabled = false;
   }
+});
+
+$("#login-form").addEventListener("input", () => {
+  $("#login-error").textContent = "";
 });
 
 i18n.onChange(() => {

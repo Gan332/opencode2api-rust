@@ -38,7 +38,7 @@ function render() {
 
 export default {
   id: "access",
-  title: "接入手册",
+  title: "接入指南",
   sub: "Chat、Responses、Anthropic 与 SDK 示例。",
   init() {
     store.on("config", render);

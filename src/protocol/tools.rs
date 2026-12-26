@@ -1,5 +1,8 @@
 //! Client tool renaming and restoration for shaped free-tier requests.
 
+use crate::jsonutil::JMap;
+use crate::protocol::Protocol;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +16,7 @@ pub struct ToolRenames {
     to_wire: BTreeMap<String, String>,
     to_client: BTreeMap<String, String>,
     official: BTreeMap<String, String>,
+    custom: BTreeSet<String>,
     by_case: BTreeMap<String, String>,
     by_shape: BTreeMap<String, String>,
 }
@@ -32,6 +36,10 @@ impl ToolRenames {
 
     pub fn empty(&self) -> bool {
         self.to_wire.is_empty()
+    }
+
+    pub fn noop(&self) -> bool {
+        self.to_wire.is_empty() && self.custom.is_empty()
     }
 
     pub fn count(&self) -> usize {
@@ -66,6 +74,24 @@ impl ToolRenames {
             return None;
         }
         self.official.get(official).cloned()
+    }
+
+    pub fn mark_custom(&mut self, client: &str) {
+        if client.is_empty() {
+            return;
+        }
+        self.custom.insert(client.to_string());
+    }
+
+    pub fn is_custom(&self, name: &str) -> bool {
+        if name.is_empty() || self.custom.is_empty() {
+            return false;
+        }
+        if self.custom.contains(name) {
+            return true;
+        }
+        let (client, _) = self.resolve(name);
+        self.custom.contains(&client)
     }
 
     pub fn add(&mut self, client: &str, wire: &str) {
@@ -159,6 +185,31 @@ impl ToolRenames {
     pub fn restore(&self, wire: &str) -> String {
         self.resolve(wire).0
     }
+}
+
+pub fn custom_tool_names(payload: &JMap, protocol: Protocol) -> Vec<String> {
+    if protocol != Protocol::Responses {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    let Some(tools) = payload.get("tools").and_then(Value::as_array) else {
+        return names;
+    };
+    for raw in tools {
+        let Some(tool) = raw.as_object() else {
+            continue;
+        };
+        if tool.get("type").and_then(Value::as_str) != Some("custom") {
+            continue;
+        }
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !name.is_empty() {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 pub fn fold_tool_name(name: &str) -> String {

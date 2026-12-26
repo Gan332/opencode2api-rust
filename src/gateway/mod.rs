@@ -24,7 +24,7 @@ use crate::models::{AvailabilityRegistry, ModelCatalog, PricingRegistry, RouteDi
 use crate::protocol::model::rename_response_model;
 use crate::protocol::request::{forced_effort, prepare_request};
 use crate::protocol::response::{convert_response, rename_response_tool, response_usage};
-use crate::protocol::tools::ToolRenames;
+use crate::protocol::tools::{custom_tool_names, ToolRenames};
 use crate::protocol::{Protocol, Usage};
 use crate::rotation::{Attempt, Manager};
 use crate::telemetry::{Metrics, RequestMeta, UpstreamAttempt};
@@ -1357,6 +1357,9 @@ async fn attempt(
             renames = shaped;
         }
         forced_stream = !stream;
+    }
+    for name in custom_tool_names(payload, external) {
+        renames.mark_custom(&name);
     }
     let v1 = upstream::is_v1_upstream(&target.base_url);
     let body = if (gateway.catalog.is_free_model(model) || target.anonymous)

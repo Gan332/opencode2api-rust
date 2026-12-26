@@ -554,7 +554,7 @@ pub fn decode_responses_tool_choice(value: &Value) -> BridgeToolChoice {
         };
     }
     match string_of(value, "type").as_str() {
-        "function" => BridgeToolChoice {
+        "function" | "custom" => BridgeToolChoice {
             mode: "named".into(),
             name: string_of(value, "name"),
         },

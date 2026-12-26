@@ -135,7 +135,11 @@ pub fn official_tool_candidates(official: &str) -> Vec<String> {
         "webfetch" => vec!["WebFetch".to_string()],
         "websearch" => vec!["WebSearch".to_string()],
         "write" => vec!["Write".to_string()],
-        "patch" => vec!["Patch".to_string()],
+        "patch" => vec![
+            "Patch".to_string(),
+            "ApplyPatch".to_string(),
+            "apply_patch".to_string(),
+        ],
         _ => Vec::new(),
     }
 }
@@ -898,6 +902,9 @@ pub fn rename_and_complete_tools(
         if wire != name {
             set_tool_name(protocol, &mut entry, &wire);
         }
+        if protocol == Protocol::Responses && str_at(&entry, &["type"]) == "custom" {
+            renames.mark_custom(&name);
+        }
         if protocol == Protocol::Chat {
             if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut) {
                 if let Some(Value::String(description)) = function.get_mut("description") {
@@ -1123,5 +1130,29 @@ mod tests {
             .and_then(Value::as_array)
             .expect("tools are an array");
         assert_eq!(shaped_tools.len(), 1);
+    }
+
+    #[test]
+    fn custom_tool_is_marked_and_patch_binds_apply_patch() {
+        let (payload, renames) = shape(
+            json!([{"type": "custom", "name": "apply_patch"}]),
+            json!([]),
+        );
+        let wire = renames.wire("apply_patch").expect("apply_patch is renamed");
+        assert!(renames.is_custom("apply_patch"));
+        assert!(renames.is_custom(&wire));
+        assert_eq!(renames.official("patch").as_deref(), Some("apply_patch"));
+        let tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("tools are an array");
+        let mut found = false;
+        for tool in tools {
+            if tool.get("name").and_then(Value::as_str) == Some(wire.as_str()) {
+                assert_eq!(tool.get("type").and_then(Value::as_str), Some("custom"));
+                found = true;
+            }
+        }
+        assert!(found);
     }
 }

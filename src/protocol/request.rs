@@ -436,23 +436,42 @@ pub fn decode_bridge_request(protocol: Protocol, input: &JMap) -> Result<BridgeR
 }
 
 fn append_responses_tool(tool: &Value, request: &mut BridgeRequest) {
-    if string_of(tool, "type") != "function" {
-        return;
+    match string_of(tool, "type").as_str() {
+        "function" => {
+            request.tools.push(BridgeTool {
+                name: string_of(tool, "name"),
+                description: string_of(tool, "description"),
+                schema: tool
+                    .as_object()
+                    .and_then(|map| map.get("parameters"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                strict: tool
+                    .as_object()
+                    .and_then(|map| map.get("strict"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        "custom" => {
+            let name = string_of(tool, "name");
+            request.tools.push(BridgeTool {
+                name: name.clone(),
+                description: string_of(tool, "description"),
+                schema: custom_tool_schema(&name),
+                strict: false,
+            });
+        }
+        _ => {}
     }
-    request.tools.push(BridgeTool {
-        name: string_of(tool, "name"),
-        description: string_of(tool, "description"),
-        schema: tool
-            .as_object()
-            .and_then(|map| map.get("parameters"))
-            .cloned()
-            .unwrap_or(Value::Null),
-        strict: tool
-            .as_object()
-            .and_then(|map| map.get("strict"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    });
+}
+
+fn custom_tool_schema(name: &str) -> Value {
+    let description = format!("The complete freeform input for {name}.");
+    jsonutil::parse_json_or_string(&format!(
+        "{{\"type\":\"object\",\"properties\":{{\"input\":{{\"type\":\"string\",\"description\":{}}}}},\"required\":[\"input\"],\"additionalProperties\":false}}",
+        serde_json::to_string(&description).unwrap_or_else(|_| "\"\"".into())
+    ))
 }
 
 fn anthropic_reasoning(input: &Value) -> Value {
@@ -1593,4 +1612,81 @@ fn valid_forced_effort(effort: &str) -> bool {
         effort,
         "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prepare_request_bridges_custom_tool_as_string_function() {
+        let input = json!({
+            "model": "m",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }],
+            "tools": [{
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "patch",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": "start: x"
+                }
+            }],
+            "tool_choice": {"type": "custom", "name": "apply_patch"}
+        });
+        let request = input.as_object().expect("object");
+        let result = prepare_request(
+            Protocol::Responses,
+            Protocol::Chat,
+            request,
+            "https://opencode.ai/zen",
+        );
+        let out = result.expect("prepare");
+        let tools = out.get("tools").and_then(Value::as_array).expect("tools");
+        assert_eq!(tools.len(), 1);
+        let tool = &tools[0];
+        assert_eq!(tool.get("type").and_then(Value::as_str), Some("function"));
+        let function = tool
+            .get("function")
+            .and_then(Value::as_object)
+            .expect("function");
+        assert_eq!(
+            function.get("name").and_then(Value::as_str),
+            Some("apply_patch")
+        );
+        let parameters = function
+            .get("parameters")
+            .and_then(Value::as_object)
+            .expect("parameters");
+        let properties = parameters
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        let input_property = properties.get("input").expect("input property");
+        assert_eq!(
+            input_property.get("type").and_then(Value::as_str),
+            Some("string")
+        );
+        let required = parameters
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("required");
+        assert!(required.iter().any(|value| value.as_str() == Some("input")));
+        let choice = out.get("tool_choice").expect("tool_choice");
+        assert_eq!(choice.get("type").and_then(Value::as_str), Some("function"));
+        let choice_function = choice
+            .get("function")
+            .and_then(Value::as_object)
+            .expect("choice function");
+        assert_eq!(
+            choice_function.get("name").and_then(Value::as_str),
+            Some("apply_patch")
+        );
+    }
 }

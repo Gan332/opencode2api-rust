@@ -5,10 +5,11 @@ use crate::jsonutil::{self, JMap};
 use crate::protocol::bridge::{
     as_prefix, merge_usage, slice_at, string_at, string_of, BridgeBlock, BridgeResponse, Usage,
 };
+use crate::protocol::content::custom_tool_call_arguments;
 use crate::protocol::response::{
     anthropic_stop, anthropic_usage, canonical_responses_incomplete, chat_stop,
-    decode_anthropic_usage, decode_openai_usage, encode_bridge_response, is_tool_stop,
-    openai_usage,
+    decode_anthropic_usage, decode_openai_usage, encode_bridge_response, freeform_tool_input,
+    is_tool_stop, openai_usage,
 };
 use crate::protocol::tools::ToolRenames;
 use crate::protocol::Protocol;
@@ -488,7 +489,8 @@ impl BridgeStreamParser {
                     .and_then(|map| map.get("item"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                if string_of(&item, "type") == "function_call" {
+                let kind = string_of(&item, "type");
+                if matches!(kind.as_str(), "function_call" | "custom_tool_call") {
                     let key = response_tool_key(value, Some(&item));
                     self.remember_tool(
                         &key,
@@ -541,13 +543,32 @@ impl BridgeStreamParser {
                 }
                 Vec::new()
             }
+            "response.custom_tool_call_input.delta" => Vec::new(),
+            "response.custom_tool_call_input.done" => {
+                let key = response_tool_key(value, None);
+                if self.response_args.get(&key).copied().unwrap_or(false) {
+                    return Vec::new();
+                }
+                self.response_args.insert(key.clone(), true);
+                let input = value.get("input").cloned().unwrap_or(Value::Null);
+                let text = custom_tool_call_arguments(&input);
+                vec![BridgeStreamEvent {
+                    kind: "tool_delta".into(),
+                    tool_key: key.clone(),
+                    tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
+                    tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
+                    text,
+                    ..Default::default()
+                }]
+            }
             "response.output_item.done" => {
                 let item = value
                     .as_object()
                     .and_then(|map| map.get("item"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                if string_of(&item, "type") == "reasoning" {
+                let kind = string_of(&item, "type");
+                if kind == "reasoning" {
                     let key = response_tool_key(value, Some(&item));
                     if self.response_reasoning.get(&key).copied().unwrap_or(false) {
                         return Vec::new();
@@ -563,7 +584,7 @@ impl BridgeStreamParser {
                     }
                     return Vec::new();
                 }
-                if string_of(&item, "type") == "function_call" {
+                if matches!(kind.as_str(), "function_call" | "custom_tool_call") {
                     let key = response_tool_key(value, Some(&item));
                     self.remember_tool(
                         &key,
@@ -582,7 +603,17 @@ impl BridgeStreamParser {
                         });
                     }
                     if !self.response_args.get(&key).copied().unwrap_or(false) {
-                        let arguments = string_of(&item, "arguments");
+                        let arguments = if kind == "custom_tool_call" {
+                            let input = item.get("input").cloned().unwrap_or(Value::Null);
+                            if input.is_null() {
+                                String::new()
+                            } else {
+                                self.response_args.insert(key.clone(), true);
+                                custom_tool_call_arguments(&input)
+                            }
+                        } else {
+                            string_of(&item, "arguments")
+                        };
                         if !arguments.is_empty() {
                             events.push(BridgeStreamEvent {
                                 kind: "tool_delta".into(),
@@ -665,7 +696,8 @@ impl BridgeStreamParser {
 
     fn responses_completed_stop(&self, response: &Value) -> String {
         for raw in slice_at(response, &["output"]) {
-            if string_of(&raw, "type") == "function_call" {
+            let kind = string_of(&raw, "type");
+            if matches!(kind.as_str(), "function_call" | "custom_tool_call") {
                 return "tool_calls".into();
             }
         }
@@ -1337,9 +1369,15 @@ impl BridgeStreamEncoder {
                 }
                 let mut item = JMap::new();
                 item.insert("id".into(), Value::String(tool.item_id.clone()));
-                item.insert("type".into(), Value::String("function_call".into()));
-                item.insert("status".into(), Value::String("in_progress".into()));
-                item.insert("arguments".into(), Value::String(String::new()));
+                if self.renames.is_custom(&tool.name) {
+                    item.insert("type".into(), Value::String("custom_tool_call".into()));
+                    item.insert("status".into(), Value::String("in_progress".into()));
+                    item.insert("input".into(), Value::String(String::new()));
+                } else {
+                    item.insert("type".into(), Value::String("function_call".into()));
+                    item.insert("status".into(), Value::String("in_progress".into()));
+                    item.insert("arguments".into(), Value::String(String::new()));
+                }
                 item.insert("call_id".into(), Value::String(tool.id.clone()));
                 item.insert("name".into(), Value::String(tool.name.clone()));
                 let item = Value::Object(item);
@@ -1392,6 +1430,9 @@ impl BridgeStreamEncoder {
                 self.chat_chunk(&data, Value::Null);
             }
             Protocol::Responses => {
+                if self.renames.is_custom(&tool.name) {
+                    return Ok(());
+                }
                 let seq = self.next_sequence();
                 let data = jsonutil::parse_json_or_string(&format!(
                     "{{\"type\":\"response.function_call_arguments.delta\",\"delta\":{},\"item_id\":{},\"output_index\":{},\"sequence_number\":{seq}}}",
@@ -1561,12 +1602,40 @@ impl BridgeStreamEncoder {
         }
         for key in self.order.clone() {
             self.start_tool(&key)?;
+            self.emit_pending_tool_arguments(&key)?;
             let Some(tool) = self.tools.get(&key).cloned() else {
                 continue;
             };
             let mut arguments = tool.arguments.clone();
             if arguments.is_empty() {
                 arguments = "{}".into();
+            }
+            if self.renames.is_custom(&tool.name) {
+                let input = freeform_tool_input(&Value::String(arguments));
+                let seq = self.next_sequence();
+                let data = jsonutil::parse_json_or_string(&format!(
+                    "{{\"type\":\"response.custom_tool_call_input.done\",\"input\":{},\"item_id\":{},\"output_index\":{},\"sequence_number\":{seq}}}",
+                    serde_json::to_string(&input).unwrap_or_else(|_| "\"\"".into()),
+                    serde_json::to_string(&tool.item_id).unwrap_or_else(|_| "\"\"".into()),
+                    tool.index
+                ));
+                self.sse("response.custom_tool_call_input.done", &data.to_string());
+                let mut item = JMap::new();
+                item.insert("id".into(), Value::String(tool.item_id.clone()));
+                item.insert("type".into(), Value::String("custom_tool_call".into()));
+                item.insert("status".into(), Value::String("completed".into()));
+                item.insert("input".into(), Value::String(input));
+                item.insert("call_id".into(), Value::String(tool.id.clone()));
+                item.insert("name".into(), Value::String(tool.name.clone()));
+                let item = Value::Object(item);
+                let seq = self.next_sequence();
+                let data = jsonutil::parse_json_or_string(&format!(
+                    "{{\"type\":\"response.output_item.done\",\"output_index\":{},\"item\":{},\"sequence_number\":{seq}}}",
+                    tool.index,
+                    serde_json::to_string(&item).unwrap_or_else(|_| "{}".into())
+                ));
+                self.sse("response.output_item.done", &data.to_string());
+                continue;
             }
             let seq = self.next_sequence();
             let data = jsonutil::parse_json_or_string(&format!(
@@ -1945,4 +2014,262 @@ pub fn forward_buffer(
         reported,
         Some(anyhow::anyhow!("unexpected end of SSE stream")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::tools::client_tool_wire_name;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn custom_renames() -> ToolRenames {
+        let mut renames = ToolRenames::new();
+        let mut used = BTreeSet::new();
+        let wire = client_tool_wire_name("apply_patch", &mut used);
+        renames.add("apply_patch", &wire);
+        renames.mark_custom("apply_patch");
+        renames.bind_official("patch", "apply_patch");
+        renames
+    }
+
+    fn sse_stream(frames: &[Value]) -> String {
+        let mut out = String::new();
+        for frame in frames {
+            out.push_str("data: ");
+            out.push_str(&frame.to_string());
+            out.push_str("\n\n");
+        }
+        out
+    }
+
+    #[test]
+    fn native_custom_tool_stream_stays_custom() {
+        let frames = vec![
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_1", "model": "m"}
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "ctc_1",
+                    "type": "custom_tool_call",
+                    "status": "in_progress",
+                    "call_id": "call_1",
+                    "name": "apply_patch",
+                    "input": ""
+                }
+            }),
+            json!({
+                "type": "response.custom_tool_call_input.delta",
+                "item_id": "ctc_1",
+                "delta": "*** Begin"
+            }),
+            json!({
+                "type": "response.custom_tool_call_input.done",
+                "item_id": "ctc_1",
+                "input": "*** Begin Patch\n*** End Patch\n"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "ctc_1",
+                    "type": "custom_tool_call",
+                    "status": "completed",
+                    "call_id": "call_1",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** End Patch\n"
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "model": "m",
+                    "status": "completed",
+                    "output": [],
+                    "usage": {
+                        "input_tokens": 1,
+                        "output_tokens": 2,
+                        "total_tokens": 3
+                    }
+                }
+            }),
+        ];
+        let stream = sse_stream(&frames);
+        let renames = custom_renames();
+        let (output, usage, reported) = transcode_buffer(
+            stream.as_bytes(),
+            Protocol::Responses,
+            Protocol::Responses,
+            "m",
+            &renames,
+        )
+        .expect("transcode");
+        assert!(reported);
+        assert_eq!(usage.total, 3);
+        assert!(!output.contains("function_call"));
+        assert!(!output.contains("function_call_arguments"));
+        assert!(output.contains("custom_tool_call"));
+        assert!(output.contains("response.custom_tool_call_input.done"));
+        let expected = serde_json::to_string("*** Begin Patch\n*** End Patch\n").expect("encode");
+        assert!(output.contains(&format!("\"input\":{expected}")));
+    }
+
+    #[test]
+    fn chat_tool_call_stream_encodes_custom_tool_input() {
+        let frames = vec![
+            json!({
+                "id": "chatcmpl_1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "m",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "patch",
+                                "arguments": "{\"patchText\":\"*** Begin Patch\\n*** End Patch\\n\"}"
+                            }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            json!({
+                "id": "chatcmpl_1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "m",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            json!({
+                "id": "chatcmpl_1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "m",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 2,
+                    "total_tokens": 3
+                }
+            }),
+        ];
+        let mut stream = sse_stream(&frames);
+        stream.push_str("data: [DONE]\n\n");
+        let renames = custom_renames();
+        let wire = renames.wire("apply_patch").expect("wire");
+        let (output, usage, reported) = transcode_buffer(
+            stream.as_bytes(),
+            Protocol::Chat,
+            Protocol::Responses,
+            "m",
+            &renames,
+        )
+        .expect("transcode");
+        assert!(reported);
+        assert_eq!(usage.total, 3);
+        assert!(!output.contains("function_call"));
+        assert!(!output.contains("function_call_arguments"));
+        assert!(!output.contains("patchText"));
+        assert!(!output.contains(&wire));
+        assert!(output.contains("custom_tool_call"));
+        assert!(output.contains("response.custom_tool_call_input.done"));
+        let expected = serde_json::to_string("*** Begin Patch\n*** End Patch\n").expect("encode");
+        assert!(output.contains(&format!("\"input\":{expected}")));
+    }
+
+    #[test]
+    fn responses_function_call_stream_rewrites_custom_tool() {
+        let renames = custom_renames();
+        let wire = renames.wire("apply_patch").expect("wire");
+        let arguments = "{\"patchText\":\"*** Begin Patch\\n*** End Patch\\n\"}";
+        let frames = vec![
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_2", "model": "m"}
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "arguments": "",
+                    "call_id": "call_1",
+                    "name": wire.clone()
+                }
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 0,
+                "delta": arguments
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_1",
+                "output_index": 0,
+                "arguments": arguments
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "status": "completed",
+                    "arguments": arguments,
+                    "call_id": "call_1",
+                    "name": wire.clone()
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_2",
+                    "model": "m",
+                    "status": "completed",
+                    "output": [],
+                    "usage": {
+                        "input_tokens": 1,
+                        "output_tokens": 2,
+                        "total_tokens": 3
+                    }
+                }
+            }),
+        ];
+        let stream = sse_stream(&frames);
+        let (output, usage, reported) = transcode_buffer(
+            stream.as_bytes(),
+            Protocol::Responses,
+            Protocol::Responses,
+            "m",
+            &renames,
+        )
+        .expect("transcode");
+        assert!(reported);
+        assert_eq!(usage.total, 3);
+        assert!(!output.contains("function_call"));
+        assert!(!output.contains("function_call_arguments"));
+        assert!(!output.contains(&wire));
+        assert!(output.contains("custom_tool_call"));
+        assert!(output.contains("response.custom_tool_call_input.done"));
+        let expected = serde_json::to_string("*** Begin Patch\n*** End Patch\n").expect("encode");
+        assert!(output.contains(&format!("\"input\":{expected}")));
+    }
 }

@@ -8,8 +8,9 @@ use crate::protocol::bridge::{
 };
 use crate::protocol::content::{
     bridge_arguments_json, bridge_reasoning_signature, bridge_reasoning_text,
-    decode_anthropic_blocks_checked, decode_chat_reasoning, decode_openai_blocks_checked,
-    decode_responses_reasoning, encode_anthropic_blocks, encode_responses_reasoning,
+    custom_tool_call_arguments, decode_anthropic_blocks_checked, decode_chat_reasoning,
+    decode_openai_blocks_checked, decode_responses_reasoning, encode_anthropic_blocks,
+    encode_responses_reasoning,
 };
 use crate::protocol::tools::ToolRenames;
 use crate::protocol::Protocol;
@@ -134,6 +135,19 @@ pub fn decode_bridge_response(protocol: Protocol, input: &JMap) -> Result<Bridge
                         arguments_json: string_of(&raw, "arguments"),
                         ..Default::default()
                     }),
+                    "custom_tool_call" => {
+                        let input = raw.get("input").cloned().unwrap_or(Value::Null);
+                        response.tools.push(BridgeBlock {
+                            kind: "tool_call".into(),
+                            id: jsonutil::first_string(&[
+                                string_of(&raw, "call_id"),
+                                string_of(&raw, "id"),
+                            ]),
+                            name: string_of(&raw, "name"),
+                            arguments_json: custom_tool_call_arguments(&input),
+                            ..Default::default()
+                        });
+                    }
                     other => bail!("Responses response has unsupported output item type {other:?}"),
                 }
             }
@@ -246,6 +260,17 @@ pub fn encode_bridge_response(
             }
             for tool in &response.tools {
                 let (name, arguments) = resolve_tool_call(renames, tool);
+                if renames.is_custom(&tool.name) {
+                    let input = freeform_tool_input(&Value::String(arguments));
+                    output.push(jsonutil::parse_json_or_string(&format!(
+                        "{{\"id\":{},\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},\"input\":{}}}",
+                        serde_json::to_string(&identity::random_id("ctc", 12)).unwrap_or_else(|_| "\"\"".into()),
+                        serde_json::to_string(&tool.id).unwrap_or_else(|_| "\"\"".into()),
+                        serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into()),
+                        serde_json::to_string(&input).unwrap_or_else(|_| "\"\"".into())
+                    )));
+                    continue;
+                }
                 output.push(jsonutil::parse_json_or_string(&format!(
                     "{{\"id\":{},\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":{},\"name\":{},\"arguments\":{}}}",
                     serde_json::to_string(&identity::random_id("fc", 12)).unwrap_or_else(|_| "\"\"".into()),
@@ -503,8 +528,31 @@ pub fn may_carry_tool_name(body: &[u8]) -> bool {
         || text.contains("\"server_tool_use\"")
 }
 
+pub fn freeform_tool_input(arguments: &Value) -> String {
+    let raw = match arguments {
+        Value::Null => return String::new(),
+        Value::String(text) if !text.is_empty() => text.clone(),
+        other => match serde_json::to_string(other) {
+            Ok(encoded) => encoded,
+            Err(_) => return String::new(),
+        },
+    };
+    let Ok(fields) = serde_json::from_str::<JMap>(&raw) else {
+        return raw;
+    };
+    if fields.len() != 1 {
+        return raw;
+    }
+    for value in fields.values() {
+        if let Value::String(text) = value {
+            return text.clone();
+        }
+    }
+    raw
+}
+
 pub fn rename_response_tool(body: &[u8], protocol: Protocol, renames: &ToolRenames) -> Vec<u8> {
-    if renames.empty() || body.is_empty() || !may_carry_tool_name(body) {
+    if renames.noop() || body.is_empty() || !may_carry_tool_name(body) {
         return body.to_vec();
     }
     let Ok(mut payload) = serde_json::from_slice::<JMap>(body) else {
@@ -535,7 +583,25 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
 
     fn rename_item(item: &mut JMap, renames: &ToolRenames) -> bool {
         match item.get("type").and_then(Value::as_str).unwrap_or_default() {
-            "function_call" | "custom_tool_call" => rename(item, renames),
+            "function_call" => {
+                let renamed = rename(item, renames);
+                let is_custom = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| renames.is_custom(name));
+                if is_custom {
+                    let arguments = item.get("arguments").cloned().unwrap_or(Value::Null);
+                    item.insert(
+                        "input".into(),
+                        Value::String(freeform_tool_input(&arguments)),
+                    );
+                    let _ = item.remove("arguments");
+                    item.insert("type".into(), Value::String("custom_tool_call".into()));
+                    return true;
+                }
+                renamed
+            }
+            "custom_tool_call" => rename(item, renames),
             _ => false,
         }
     }
@@ -628,4 +694,155 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
         Protocol::SystemOne => {}
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::tools::client_tool_wire_name;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn custom_renames() -> ToolRenames {
+        let mut renames = ToolRenames::new();
+        let mut used = BTreeSet::new();
+        let wire = client_tool_wire_name("apply_patch", &mut used);
+        renames.add("apply_patch", &wire);
+        renames.mark_custom("apply_patch");
+        renames.bind_official("patch", "apply_patch");
+        renames
+    }
+
+    #[test]
+    fn freeform_tool_input_unwraps_single_string_field() {
+        assert_eq!(freeform_tool_input(&Value::Null), "");
+        assert_eq!(freeform_tool_input(&json!("plain text")), "plain text");
+        assert_eq!(
+            freeform_tool_input(&json!({"patchText": "*** Begin Patch\n*** End Patch\n"})),
+            "*** Begin Patch\n*** End Patch\n"
+        );
+        assert_eq!(freeform_tool_input(&json!({"input": ""})), "");
+        assert_eq!(freeform_tool_input(&json!({"a": 1})), "{\"a\":1}");
+        assert_eq!(
+            freeform_tool_input(&json!({"a": "x", "b": "y"})),
+            "{\"a\":\"x\",\"b\":\"y\"}"
+        );
+        assert_eq!(freeform_tool_input(&json!([1, 2])), "[1,2]");
+        assert_eq!(freeform_tool_input(&json!("")), "\"\"");
+        assert_eq!(freeform_tool_input(&json!("not json")), "not json");
+    }
+
+    #[test]
+    fn convert_response_turns_custom_tool_call_into_custom_item() {
+        let renames = custom_renames();
+        let body_value = json!({
+            "id": "chatcmpl-1",
+            "model": "m",
+            "created": 1,
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "patch",
+                            "arguments": "{\"patchText\":\"*** Begin Patch\\n*** End Patch\\n\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 2,
+                "total_tokens": 3
+            }
+        });
+        let body = serde_json::to_vec(&body_value).expect("encode");
+        let result = convert_response(Protocol::Chat, Protocol::Responses, &body, &renames);
+        let output = result.expect("convert");
+        let value: Value = serde_json::from_slice(&output).expect("decode");
+        let items = value["output"].as_array().expect("output");
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(
+            item.get("type").and_then(Value::as_str),
+            Some("custom_tool_call")
+        );
+        assert_eq!(
+            item.get("name").and_then(Value::as_str),
+            Some("apply_patch")
+        );
+        assert_eq!(
+            item.get("input").and_then(Value::as_str),
+            Some("*** Begin Patch\n*** End Patch\n")
+        );
+        assert!(item.get("arguments").is_none());
+    }
+
+    #[test]
+    fn rename_response_tool_converts_custom_function_call() {
+        let renames = custom_renames();
+        let body_value = json!({
+            "item": {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "patch",
+                "arguments": "{\"patchText\":\"hello\"}"
+            }
+        });
+        let body = serde_json::to_vec(&body_value).expect("encode");
+        let renamed = rename_response_tool(&body, Protocol::Responses, &renames);
+        let value: Value = serde_json::from_slice(&renamed).expect("decode");
+        let item = value["item"].as_object().expect("item");
+        assert_eq!(
+            item.get("type").and_then(Value::as_str),
+            Some("custom_tool_call")
+        );
+        assert_eq!(
+            item.get("name").and_then(Value::as_str),
+            Some("apply_patch")
+        );
+        assert_eq!(
+            item.get("input").and_then(Value::as_str),
+            Some("hello")
+        );
+        assert!(item.get("arguments").is_none());
+    }
+
+    #[test]
+    fn custom_mark_alone_triggers_rewrite() {
+        let mut renames = ToolRenames::new();
+        renames.mark_custom("apply_patch");
+        assert!(!renames.noop());
+        let body_value = json!({
+            "item": {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "apply_patch",
+                "arguments": "{\"input\":\"patch\"}"
+            }
+        });
+        let body = serde_json::to_vec(&body_value).expect("encode");
+        let renamed = rename_response_tool(&body, Protocol::Responses, &renames);
+        let value: Value = serde_json::from_slice(&renamed).expect("decode");
+        let item = value["item"].as_object().expect("item");
+        assert_eq!(
+            item.get("type").and_then(Value::as_str),
+            Some("custom_tool_call")
+        );
+        assert_eq!(
+            item.get("name").and_then(Value::as_str),
+            Some("apply_patch")
+        );
+        assert_eq!(
+            item.get("input").and_then(Value::as_str),
+            Some("patch")
+        );
+        assert!(item.get("arguments").is_none());
+    }
 }

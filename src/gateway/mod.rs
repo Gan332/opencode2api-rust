@@ -17,7 +17,7 @@ pub mod tooladapt;
 pub mod toolshape;
 pub mod upstream;
 
-use crate::config::{self, Config, Tier};
+use crate::config::{self, Config, PromptEnvironmentConfig, Tier};
 use crate::gateway::first_event::ByteStream;
 use crate::identity::RequestIDs;
 use crate::jsonutil::JMap;
@@ -48,6 +48,7 @@ use time::OffsetDateTime;
 
 const MAX_REQUEST_BODY: usize = 32 << 20;
 const MAX_RESPONSE_BODY: usize = 64 << 20;
+const MAX_ERROR_BODY: usize = 4 << 20;
 const WARP_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -885,19 +886,22 @@ async fn handle_inference(
             )
         }
     };
-    if let Err(error) = client_environment::extract_client_environment(
+    let (environment, stripped_environment) = match client_environment::extract_client_environment(
         &mut payload,
         external,
         gateway.cfg.upstream.prompt_environment.as_ref(),
     ) {
-        return errors::error_response(
-            external,
-            StatusCode::BAD_REQUEST,
-            &error.to_string(),
-            "invalid_request_error",
-            "",
-        );
-    }
+        Ok(value) => value,
+        Err(error) => {
+            return errors::error_response(
+                external,
+                StatusCode::BAD_REQUEST,
+                &error.to_string(),
+                "invalid_request_error",
+                "client_environment",
+            )
+        }
+    };
     let public_model = crate::jsonutil::get_str(&payload, "model");
     if public_model.is_empty() {
         return errors::error_response(
@@ -936,6 +940,9 @@ async fn handle_inference(
         &model,
         &mut alias,
         &mut request_ids,
+        &environment,
+        stripped_environment,
+        body.as_ref(),
     )
     .await;
     let success = result
@@ -1008,6 +1015,14 @@ async fn handle_inference(
                 success: status.is_success(),
                 outcome,
             });
+            let mut response = response;
+            if let Some(token) = rotation_token.as_ref() {
+                if let Ok(value) = HeaderValue::from_str(&token.model) {
+                    response
+                        .headers_mut()
+                        .insert("x-resolved-model", value);
+                }
+            }
             response
         }
         Err(error) => {
@@ -1244,7 +1259,7 @@ fn encode_anonymous_body(payload: &JMap, protocol: Protocol, v1: bool) -> Result
     Ok(output.into_bytes())
 }
 
-#[allow(clippy::ptr_arg)]
+#[allow(clippy::ptr_arg, clippy::too_many_arguments)]
 async fn attempt_with_retries(
     gateway: &Arc<Gateway>,
     payload: &mut JMap,
@@ -1252,13 +1267,28 @@ async fn attempt_with_retries(
     model: &str,
     alias: &mut String,
     ids: &mut RequestIDs,
+    environment: &PromptEnvironmentConfig,
+    stripped_environment: bool,
+    original_body: &[u8],
 ) -> Result<AttemptResult> {
     let limit = gateway.cfg.retry.max_attempts.max(1);
     let mut last_result: Option<AttemptResult> = None;
     let mut last_error: Option<anyhow::Error> = None;
     let mut tried_egresses = HashSet::new();
     for number in 1..=limit {
-        match attempt(gateway, payload, external, model, alias, ids).await {
+        match attempt(
+            gateway,
+            payload,
+            external,
+            model,
+            alias,
+            ids,
+            environment,
+            stripped_environment,
+            original_body,
+        )
+        .await
+        {
             Ok(result) => {
                 let retryable = result.retryable;
                 if let Some(key) = result.egress_key.as_ref() {
@@ -1313,7 +1343,7 @@ struct AttemptResult {
     egress_key: Option<String>,
 }
 
-#[allow(clippy::ptr_arg)]
+#[allow(clippy::ptr_arg, clippy::too_many_arguments)]
 async fn attempt(
     gateway: &Arc<Gateway>,
     payload: &mut JMap,
@@ -1321,43 +1351,100 @@ async fn attempt(
     model: &str,
     alias: &mut String,
     ids: &mut RequestIDs,
+    environment: &PromptEnvironmentConfig,
+    stripped_environment: bool,
+    original_body: &[u8],
 ) -> Result<AttemptResult> {
     let cfg = &gateway.cfg;
     let mut target = resolve_target(gateway, model, external)?;
     target.public_model = alias.clone();
-    if let Some(effort) = cfg
-        .reasoning
-        .effort_by_model
-        .get(model)
-        .cloned()
-        .or_else(|| {
-            if cfg.reasoning.effort.is_empty() {
-                None
-            } else {
-                Some(cfg.reasoning.effort.clone())
-            }
-        })
-    {
-        forced_effort(external, payload, &effort);
+    let is_system_one = target.protocol == Protocol::SystemOne;
+    if is_system_one && external != Protocol::SystemOne {
+        let has_questions = payload
+            .get("questions")
+            .and_then(Value::as_object)
+            .map(|questions| !questions.is_empty())
+            .unwrap_or(false);
+        let has_state = payload
+            .get("state")
+            .map(|state| !state.is_null())
+            .unwrap_or(false);
+        if !has_questions || !has_state {
+            let response = errors::error_response(
+                external,
+                StatusCode::BAD_REQUEST,
+                "this model uses System One decisions, not chat; send state and typed questions to /v1/systemone",
+                "invalid_request_error",
+                "model",
+            );
+            return Ok(AttemptResult {
+                response,
+                status: StatusCode::BAD_REQUEST,
+                target,
+                usage: Usage::default(),
+                reported: false,
+                outcome: "invalid_request".into(),
+                retryable: false,
+                egress_key: None,
+            });
+        }
+    } else if external == Protocol::SystemOne && !is_system_one {
+        let response = errors::error_response(
+            external,
+            StatusCode::BAD_REQUEST,
+            "the model does not use the systemone protocol",
+            "invalid_request_error",
+            "model",
+        );
+        return Ok(AttemptResult {
+            response,
+            status: StatusCode::BAD_REQUEST,
+            target,
+            usage: Usage::default(),
+            reported: false,
+            outcome: "invalid_request".into(),
+            retryable: false,
+            egress_key: None,
+        });
+    }
+    if !is_system_one {
+        if let Some(effort) = cfg
+            .reasoning
+            .effort_by_model
+            .get(model)
+            .cloned()
+            .or_else(|| {
+                if cfg.reasoning.effort.is_empty() {
+                    None
+                } else {
+                    Some(cfg.reasoning.effort.clone())
+                }
+            })
+        {
+            forced_effort(external, payload, &effort);
+        }
     }
     payload.insert("model".into(), Value::String(target.model.clone()));
     let title_request = title::is_title_generation_request(payload);
     let stream = crate::jsonutil::get_bool(payload, "stream");
-    let namespaces = client_tool_namespaces(&Value::Object(payload.clone()), external);
-    let mut prepared = prepare_request(external, target.protocol, payload, &target.base_url)?;
+    let payload_value = Value::Object(payload.clone());
+    let namespaces = client_tool_namespaces(&payload_value, external);
+    let mut prepared = if is_system_one {
+        payload.clone()
+    } else {
+        prepare_request(external, target.protocol, payload, &target.base_url)?
+    };
+    let free_tier = gateway.catalog.is_free_model(model) || target.anonymous;
     let mut renames = ToolRenames::new();
-    for name in custom_tool_names(&Value::Object(payload.clone()), external) {
-        renames.mark_custom(&name);
-    }
     let mut forced_stream = false;
-    if gateway.catalog.is_free_model(model) || target.anonymous {
+    if !is_system_one && free_tier {
         let v1 = upstream::is_v1_upstream(&target.base_url);
         if let Some(shaped) = shape_free_tier_body(
             &mut prepared,
             target.protocol,
             v1,
             title_request,
-            cfg.upstream.prompt_environment.as_ref(),
+            Some(environment),
         ) {
             renames = shaped;
         }
@@ -1366,11 +1453,17 @@ async fn attempt(
     for (name, namespace) in &namespaces {
         renames.declare_namespace(name, namespace);
     }
+    for name in custom_tool_names(&payload_value, external) {
+        renames.mark_custom(&name);
+    }
     let v1 = upstream::is_v1_upstream(&target.base_url);
-    let body = if (gateway.catalog.is_free_model(model) || target.anonymous)
-        && target.protocol == Protocol::Chat
-        && !v1
-    {
+    let body = if is_system_one {
+        if stripped_environment || target.model != target.public_model {
+            serde_json::to_vec(&prepared)?
+        } else {
+            original_body.to_vec()
+        }
+    } else if free_tier && target.protocol == Protocol::Chat && !v1 {
         encode_anonymous_body(&prepared, target.protocol, v1)?
     } else {
         serde_json::to_vec(&prepared)?
@@ -1400,9 +1493,18 @@ async fn attempt(
     let egress_key = egress.lease.as_ref().map(|lease| lease.egress_key());
     let mut upstream_body = guard_stream(raw_body, &egress, gateway);
     if !status.is_success() {
-        let body = collect_stream(upstream_body, MAX_RESPONSE_BODY)
-            .await
-            .unwrap_or_default();
+        let mut body = Vec::new();
+        while body.len() < MAX_ERROR_BODY {
+            let Some(chunk) = upstream_body.next().await else {
+                break;
+            };
+            let Ok(chunk) = chunk else {
+                break;
+            };
+            let remaining = MAX_ERROR_BODY - body.len();
+            let take = chunk.len().min(remaining);
+            body.extend_from_slice(&chunk[..take]);
+        }
         let retry_after = upstream_headers
             .get(header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
@@ -1456,8 +1558,14 @@ async fn attempt(
         } else {
             "upstream_status"
         };
-        let response =
-            errors::copy_upstream_response(status, &upstream_headers, body.to_vec(), &ids.request);
+        let response = errors::copy_error_response(
+            external,
+            status,
+            &upstream_headers,
+            &body,
+            &ids.request,
+            &|value: &str| gateway.redact(value),
+        );
         return Ok(AttemptResult {
             response,
             status,
@@ -1473,14 +1581,16 @@ async fn attempt(
         gateway.anonymous.note_success();
         gateway.anonymous.mark_success(node);
     }
-    let content_type = upstream_headers
+    let upstream_content_type = upstream_headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
-        .to_ascii_lowercase();
+        .to_string();
+    let content_type = upstream_content_type.to_ascii_lowercase();
     let first_event_timeout =
         Duration::from_secs(cfg.performance.first_event_timeout_seconds.max(0) as u64);
-    if (stream || forced_stream)
+    if !is_system_one
+        && (stream || forced_stream)
         && content_type.contains("text/event-stream")
         && !first_event_timeout.is_zero()
     {
@@ -1503,7 +1613,39 @@ async fn attempt(
             }
         }
     }
-    if stream {
+    if is_system_one && content_type.starts_with("text/event-stream") {
+        let mut response = Response::new(Body::from_stream(sse::forward_response_stream(
+            upstream_body,
+            target.model.clone(),
+            target.public_model.clone(),
+        )));
+        *response.status_mut() = status;
+        if let Ok(value) = HeaderValue::from_str(&upstream_content_type) {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, value);
+        }
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        if let Ok(value) = HeaderValue::from_str(&ids.request) {
+            if !ids.request.is_empty() {
+                response.headers_mut().insert("x-request-id", value);
+            }
+        }
+        gateway.observe(model, true, status, "");
+        return Ok(AttemptResult {
+            response,
+            status,
+            target,
+            usage: Usage::default(),
+            reported: false,
+            outcome: "success".into(),
+            retryable: false,
+            egress_key,
+        });
+    }
+    if stream && !is_system_one {
         let resumer: Option<Arc<dyn crate::protocol::stream_resume::StreamResumer>> =
             if cfg.retry.stream_resume_enabled
                 && cfg.retry.stream_resume_max_attempts > 0
@@ -1529,12 +1671,13 @@ async fn attempt(
                 from: target.protocol,
                 to: external,
                 model: target.public_model.clone(),
+                source_model: target.model.clone(),
                 renames,
                 resumer,
                 max_resumes: cfg.retry.stream_resume_max_attempts.max(0) as usize,
             },
         )));
-        *response.status_mut() = StatusCode::OK;
+        *response.status_mut() = status;
         response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream; charset=utf-8"),
@@ -1562,38 +1705,139 @@ async fn attempt(
             egress_key,
         });
     }
-    let raw = collect_stream(upstream_body, MAX_RESPONSE_BODY).await?;
+    let mut raw_bytes = Vec::new();
+    let mut read_error: Option<&str> = None;
+    while let Some(chunk) = upstream_body.next().await {
+        match chunk {
+            Ok(chunk) => {
+                if raw_bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY {
+                    read_error = Some("upstream response exceeds 64 MiB");
+                    break;
+                }
+                raw_bytes.extend_from_slice(&chunk);
+            }
+            Err(_) => {
+                read_error = Some("failed to read upstream response");
+                break;
+            }
+        }
+    }
+    if let Some(message) = read_error {
+        gateway.observe(model, false, StatusCode::BAD_GATEWAY, "");
+        let response = errors::error_response(
+            external,
+            StatusCode::BAD_GATEWAY,
+            message,
+            "upstream_error",
+            &ids.request,
+        );
+        return Ok(AttemptResult {
+            response,
+            status: StatusCode::BAD_GATEWAY,
+            target,
+            usage: Usage::default(),
+            reported: false,
+            outcome: "upstream_error".into(),
+            retryable: false,
+            egress_key,
+        });
+    }
+    let raw = Bytes::from(raw_bytes);
+    if is_system_one {
+        let usage_info = response_usage(target.protocol, &raw);
+        let reported = usage_info.is_some();
+        let usage = usage_info.unwrap_or_default();
+        let output = rename_response_model(&raw, &target.model, &target.public_model);
+        let mut headers_out = HeaderMap::new();
+        headers_out.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        gateway.observe(model, true, status, "");
+        let response = errors::copy_upstream_response(status, &headers_out, output, &ids.request);
+        return Ok(AttemptResult {
+            response,
+            status,
+            target,
+            usage,
+            reported,
+            outcome: "success".into(),
+            retryable: false,
+            egress_key,
+        });
+    }
     let bytes = if forced_stream {
         match crate::protocol::stream::collapse_stream(&raw, target.protocol, &target.model) {
             Ok(collapsed) => Bytes::from(collapsed),
-            Err(_) => raw,
+            Err(_) => {
+                gateway.observe(model, false, StatusCode::BAD_GATEWAY, "");
+                let response = errors::error_response(
+                    external,
+                    StatusCode::BAD_GATEWAY,
+                    "unsupported upstream response",
+                    "upstream_error",
+                    &ids.request,
+                );
+                return Ok(AttemptResult {
+                    response,
+                    status: StatusCode::BAD_GATEWAY,
+                    target,
+                    usage: Usage::default(),
+                    reported: false,
+                    outcome: "upstream_error".into(),
+                    retryable: false,
+                    egress_key,
+                });
+            }
         }
     } else {
         raw
     };
-    let usage = response_usage(target.protocol, &bytes).unwrap_or_default();
+    let renamed = rename_response_tool(&bytes, target.protocol, &renames);
+    let usage_info = response_usage(target.protocol, &renamed);
+    let reported = usage_info.is_some();
+    let usage = usage_info.unwrap_or_default();
     let mut output = if target.protocol != external {
-        convert_response(target.protocol, external, &bytes, &renames)?
+        match convert_response(target.protocol, external, &renamed, &renames) {
+            Ok(output) => output,
+            Err(_) => {
+                gateway.observe(model, false, StatusCode::BAD_GATEWAY, "");
+                let response = errors::error_response(
+                    external,
+                    StatusCode::BAD_GATEWAY,
+                    "unsupported upstream response",
+                    "upstream_error",
+                    &ids.request,
+                );
+                return Ok(AttemptResult {
+                    response,
+                    status: StatusCode::BAD_GATEWAY,
+                    target,
+                    usage,
+                    reported,
+                    outcome: "upstream_error".into(),
+                    retryable: false,
+                    egress_key,
+                });
+            }
+        }
     } else {
-        rename_response_tool(&bytes, external, &renames)
+        renamed
     };
-    if target.public_model != target.model {
-        output = rename_response_model(&output, &target.model, &target.public_model);
-    }
+    output = rename_response_model(&output, &target.model, &target.public_model);
     let mut headers_out = HeaderMap::new();
     headers_out.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
+        HeaderValue::from_static("application/json"),
     );
     gateway.observe(model, true, status, "");
-    let response =
-        errors::copy_upstream_response(StatusCode::OK, &headers_out, output, &ids.request);
+    let response = errors::copy_upstream_response(status, &headers_out, output, &ids.request);
     Ok(AttemptResult {
         response,
         status,
         target,
         usage,
-        reported: usage.total > 0,
+        reported,
         outcome: "success".into(),
         retryable: false,
         egress_key,

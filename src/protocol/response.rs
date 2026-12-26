@@ -561,21 +561,30 @@ pub fn rename_response_tool(body: &[u8], protocol: Protocol, renames: &ToolRenam
 }
 
 pub fn freeform_tool_input(arguments: &str) -> String {
-    if arguments.is_empty() {
-        return String::new();
-    }
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(arguments) else {
-        return arguments.to_string();
+    freeform_tool_input_value(&Value::String(arguments.to_string()))
+}
+
+pub fn freeform_tool_input_value(arguments: &Value) -> String {
+    let raw = match arguments {
+        Value::Null => return String::new(),
+        Value::String(text) if !text.is_empty() => text.clone(),
+        other => match serde_json::to_string(other) {
+            Ok(encoded) => encoded,
+            Err(_) => return String::new(),
+        },
+    };
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&raw) else {
+        return raw;
     };
     if fields.len() != 1 {
-        return arguments.to_string();
+        return raw;
     }
     for value in fields.values() {
         if let Some(text) = value.as_str() {
             return text.to_string();
         }
     }
-    arguments.to_string()
+    raw
 }
 
 pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &ToolRenames) -> bool {
@@ -609,27 +618,20 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
     fn rename_item(item: &mut JMap, renames: &ToolRenames) -> bool {
         match item.get("type").and_then(Value::as_str).unwrap_or_default() {
             "function_call" => {
-                let renamed = rename(item, renames);
+                let mut changed = rename(item, renames);
                 if let Some(name) = item.get("name").and_then(Value::as_str) {
                     if renames.is_custom(name) {
-                        let input = freeform_tool_input(
-                            item.get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default(),
-                        );
+                        let arguments = item.get("arguments").cloned().unwrap_or(Value::Null);
+                        let input = freeform_tool_input_value(&arguments);
                         item.insert("input".into(), Value::String(input));
                         item.remove("arguments");
                         item.insert("type".into(), Value::String("custom_tool_call".into()));
-                        stamp_tool_namespace(item, renames);
-                        return true;
+                        changed = true;
                     }
                 }
-                stamp_tool_namespace(item, renames) || renamed
+                stamp_tool_namespace(item, renames) || changed
             }
-            "custom_tool_call" => {
-                let renamed = rename(item, renames);
-                stamp_tool_namespace(item, renames) || renamed
-            }
+            "custom_tool_call" => stamp_tool_namespace(item, renames) || rename(item, renames),
             _ => false,
         }
     }

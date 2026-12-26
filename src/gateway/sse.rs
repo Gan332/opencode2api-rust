@@ -2,6 +2,7 @@
 //! stream continuation.
 
 use crate::gateway::first_event::ByteStream;
+use crate::protocol::model::rename_stream_model;
 use crate::protocol::stream::{
     split_sse_frames, BridgeStreamEncoder, BridgeStreamEvent, BridgeStreamParser,
 };
@@ -23,6 +24,7 @@ pub struct StreamOptions {
     pub from: Protocol,
     pub to: Protocol,
     pub model: String,
+    pub source_model: String,
     pub renames: ToolRenames,
     pub resumer: Option<Arc<dyn StreamResumer>>,
     pub max_resumes: usize,
@@ -41,8 +43,42 @@ pub fn transcode_response_stream(
     })
 }
 
-async fn send_error(sender: &mpsc::Sender<Result<Bytes, Infallible>>, message: &str) {
-    let _ = sender.send(Ok(Bytes::from(error_frame(message)))).await;
+pub fn forward_response_stream(
+    mut source: ByteStream,
+    source_model: String,
+    public_model: String,
+) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
+    let (sender, receiver) = mpsc::channel::<Result<Bytes, Infallible>>(32);
+    tokio::spawn(async move {
+        let mut buffer = String::new();
+        while let Some(chunk) = source.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    if !buffer.is_empty() {
+                        let _ = sender.send(Ok(Bytes::from(buffer))).await;
+                    }
+                    return;
+                }
+            };
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            let mut output = String::new();
+            while let Some((frame, rest)) = take_frame(&buffer) {
+                buffer = rest;
+                let renamed = rename_stream_model(frame.as_bytes(), &source_model, &public_model);
+                output.push_str(&String::from_utf8_lossy(&renamed));
+            }
+            if !output.is_empty() && sender.send(Ok(Bytes::from(output))).await.is_err() {
+                return;
+            }
+        }
+        if !buffer.is_empty() {
+            let _ = sender.send(Ok(Bytes::from(buffer))).await;
+        }
+    });
+    futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    })
 }
 
 fn accumulate(acc: &mut ResumeAccumulator, event: &BridgeStreamEvent) {
@@ -74,6 +110,7 @@ async fn run_stream(
         from,
         to,
         model,
+        source_model,
         renames,
         resumer,
         max_resumes,
@@ -88,6 +125,7 @@ async fn run_stream(
     'segments: loop {
         let mut buffer = String::new();
         let mut done = false;
+        let mut stream_failed = false;
         loop {
             let next = source.next().await;
             let Some(chunk) = next else {
@@ -95,24 +133,40 @@ async fn run_stream(
             };
             let chunk = match chunk {
                 Ok(chunk) => chunk,
-                Err(_) => break,
+                Err(_) => {
+                    stream_failed = true;
+                    break;
+                }
             };
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             if buffer.len() > MAX_PENDING {
+                stream_failed = true;
                 break;
             }
             let mut frames_done = false;
             while let Some((frame, rest)) = take_frame(&buffer) {
                 buffer = rest;
+                let frame = rename_stream_model(frame.as_bytes(), &source_model, &model);
+                let frame = String::from_utf8_lossy(&frame);
                 for (name, data) in split_sse_frames(&frame) {
                     let events = match parser.parse(&name, &data) {
                         Ok(events) => events,
                         Err(_) => {
-                            send_error(&sender, "upstream SSE event could not be decoded").await;
+                            let error = BridgeStreamEvent {
+                                kind: "error".into(),
+                                error: "upstream SSE event could not be decoded".into(),
+                                error_type: "upstream_error".into(),
+                                ..Default::default()
+                            };
+                            let _ = encoder.emit(&error);
+                            let output = encoder.take_output();
+                            if !output.is_empty() {
+                                let _ = sender.send(Ok(Bytes::from(output))).await;
+                            }
                             return;
                         }
                     };
-                    for event in events {
+                    for mut event in events {
                         if event.kind != "text" && overlap_pending {
                             let trimmed = trim_resumed_overlap(&overlap_tail, &overlap_buffer);
                             overlap_pending = false;
@@ -150,14 +204,20 @@ async fn run_stream(
                             }
                             continue;
                         }
+                        if event.kind == "error" {
+                            event.error = "upstream stream failed".into();
+                            event.error_type = "upstream_error".into();
+                        }
                         accumulate(&mut acc, &event);
                         let terminal = event.kind == "done" || event.kind == "error";
-                        if encoder.emit(&event).is_err() {
+                        let emitted = encoder.emit(&event);
+                        let output = encoder.take_output();
+                        if !output.is_empty()
+                            && sender.send(Ok(Bytes::from(output))).await.is_err()
+                        {
                             return;
                         }
-                        let output = encoder.take_output();
-                        if !output.is_empty() && sender.send(Ok(Bytes::from(output))).await.is_err()
-                        {
+                        if emitted.is_err() {
                             return;
                         }
                         if terminal {
@@ -216,21 +276,17 @@ async fn run_stream(
                 }
             }
         }
-        if !encoder.started {
-            let _ = encoder.emit(&BridgeStreamEvent {
-                kind: "error".into(),
-                error: "upstream SSE stream ended before output".into(),
-                error_type: "upstream_error".into(),
-                ..Default::default()
-            });
-        } else if encoder.finish().is_err() {
-            let _ = encoder.emit(&BridgeStreamEvent {
-                kind: "error".into(),
-                error: "upstream SSE stream ended before a terminal event".into(),
-                error_type: "upstream_error".into(),
-                ..Default::default()
-            });
-        }
+        let error = BridgeStreamEvent {
+            kind: "error".into(),
+            error: if stream_failed {
+                "upstream SSE stream failed".into()
+            } else {
+                "upstream SSE stream ended before a terminal event".into()
+            },
+            error_type: "upstream_error".into(),
+            ..Default::default()
+        };
+        let _ = encoder.emit(&error);
         let output = encoder.take_output();
         if !output.is_empty() {
             let _ = sender.send(Ok(Bytes::from(output))).await;
@@ -251,11 +307,4 @@ fn take_frame(buffer: &str) -> Option<(String, String)> {
     let frame = buffer[..index + length].to_string();
     let rest = buffer[index + length..].to_string();
     Some((frame, rest))
-}
-
-fn error_frame(message: &str) -> String {
-    let payload = serde_json::json!({
-        "error": {"message": message, "type": "upstream_error", "param": null, "code": null}
-    });
-    format!("data: {payload}\n\n")
 }

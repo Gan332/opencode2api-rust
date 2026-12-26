@@ -806,10 +806,7 @@ mod tests {
             item.get("name").and_then(Value::as_str),
             Some("apply_patch")
         );
-        assert_eq!(
-            item.get("input").and_then(Value::as_str),
-            Some("hello")
-        );
+        assert_eq!(item.get("input").and_then(Value::as_str), Some("hello"));
         assert!(item.get("arguments").is_none());
     }
 
@@ -839,10 +836,7 @@ mod tests {
             item.get("name").and_then(Value::as_str),
             Some("apply_patch")
         );
-        assert_eq!(
-            item.get("input").and_then(Value::as_str),
-            Some("patch")
-        );
+        assert_eq!(item.get("input").and_then(Value::as_str), Some("patch"));
         assert!(item.get("arguments").is_none());
     }
 }

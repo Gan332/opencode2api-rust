@@ -138,6 +138,12 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    pub fn redact(&self, value: &str) -> String {
+        let redactor = config::secret_redactor();
+        redactor.replace(&self.cfg);
+        redactor.redact(value)
+    }
+
     fn observe(&self, model: &str, success: bool, status: StatusCode, body: &str) {
         let Some(availability) = &self.availability else {
             return;
@@ -1018,9 +1024,7 @@ async fn handle_inference(
             let mut response = response;
             if let Some(token) = rotation_token.as_ref() {
                 if let Ok(value) = HeaderValue::from_str(&token.model) {
-                    response
-                        .headers_mut()
-                        .insert("x-resolved-model", value);
+                    response.headers_mut().insert("x-resolved-model", value);
                 }
             }
             response
@@ -1621,9 +1625,7 @@ async fn attempt(
         )));
         *response.status_mut() = status;
         if let Ok(value) = HeaderValue::from_str(&upstream_content_type) {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, value);
+            response.headers_mut().insert(header::CONTENT_TYPE, value);
         }
         response
             .headers_mut()

@@ -212,8 +212,7 @@ async fn run_stream(
                         let terminal = event.kind == "done" || event.kind == "error";
                         let emitted = encoder.emit(&event);
                         let output = encoder.take_output();
-                        if !output.is_empty()
-                            && sender.send(Ok(Bytes::from(output))).await.is_err()
+                        if !output.is_empty() && sender.send(Ok(Bytes::from(output))).await.is_err()
                         {
                             return;
                         }

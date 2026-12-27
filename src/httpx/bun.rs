@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use url::Url;
 
-pub const V1_BUN_VERSION: &str = "1.3.14";
+pub const V1_BUN_VERSION: &str = "1.4.4";
 
-pub const BUN_COMMON_HEADERS: [&str; 27] = [
+pub const BUN_COMMON_HEADERS: [&str; 26] = [
     "Accept",
     "Accept-Charset",
     "Accept-Encoding",
@@ -18,7 +18,6 @@ pub const BUN_COMMON_HEADERS: [&str; 27] = [
     "Connection",
     "Content-Encoding",
     "Content-Language",
-    "Content-Length",
     "Content-Type",
     "Cookie",
     "DNT",
@@ -81,15 +80,8 @@ pub fn bun_request_head(
     head.push_str(&request_target(url));
     head.push_str(" HTTP/1.1\r\n");
 
-    let mut wrote_length = false;
     for name in BUN_COMMON_HEADERS {
         let lower = name.to_ascii_lowercase();
-        if lower == "content-length" && body_length.is_some() {
-            head.push_str(&format!("{name}: {}\r\n", body_length.unwrap_or(0)));
-            values.remove(&lower);
-            wrote_length = true;
-            continue;
-        }
         if let Some(value) = values.remove(&lower) {
             head.push_str(name);
             head.push_str(": ");
@@ -125,8 +117,8 @@ pub fn bun_request_head(
     if !has_encoding {
         head.push_str("Accept-Encoding: gzip, deflate, br, zstd\r\n");
     }
-    if body_length.is_some() && !wrote_length {
-        head.push_str(&format!("Content-Length: {}\r\n", body_length.unwrap_or(0)));
+    if let Some(length) = body_length {
+        head.push_str(&format!("Content-Length: {length}\r\n"));
     }
     head.push_str("\r\n");
     Ok((head.into_bytes(), !has_encoding))

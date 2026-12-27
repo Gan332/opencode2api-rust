@@ -3,7 +3,7 @@
 
 use crate::gateway::first_event::ByteStream;
 use crate::protocol::stream::{
-    split_sse_frames, BridgeStreamEncoder, BridgeStreamEvent, BridgeStreamParser,
+    split_sse_frames_borrowed, BridgeStreamEncoder, BridgeStreamEvent, BridgeStreamParser,
 };
 use crate::protocol::stream_resume::{
     resume_text_tail, trim_resumed_overlap, ResumeAccumulator, StreamResumer,
@@ -102,10 +102,11 @@ async fn run_stream(
             if buffer.len() > MAX_PENDING {
                 break;
             }
-            let mut frames_done = false;
-            while let Some((frame, rest)) = take_frame(&buffer) {
-                buffer = rest;
-                for (name, data) in split_sse_frames(&frame) {
+            let mut consumed = 0usize;
+            while let Some(end) = frame_end(&buffer[consumed..]) {
+                let start = consumed;
+                consumed += end;
+                for (name, data) in split_sse_frames_borrowed(&buffer[start..consumed]) {
                     let events = match parser.parse(&name, &data) {
                         Ok(events) => events,
                         Err(_) => {
@@ -174,11 +175,13 @@ async fn run_stream(
                     }
                 }
                 if done {
-                    frames_done = true;
                     break;
                 }
             }
-            if done || frames_done {
+            if consumed > 0 {
+                buffer.drain(..consumed);
+            }
+            if done {
                 break;
             }
         }
@@ -245,18 +248,15 @@ async fn run_stream(
     }
 }
 
-fn take_frame(buffer: &str) -> Option<(String, String)> {
+fn frame_end(buffer: &str) -> Option<usize> {
     let lf = buffer.find("\n\n");
     let crlf = buffer.find("\r\n\r\n");
-    let (index, length) = match (lf, crlf) {
-        (Some(lf), Some(crlf)) if crlf < lf => (crlf, 4),
-        (Some(lf), _) => (lf, 2),
-        (None, Some(crlf)) => (crlf, 4),
-        (None, None) => return None,
-    };
-    let frame = buffer[..index + length].to_string();
-    let rest = buffer[index + length..].to_string();
-    Some((frame, rest))
+    match (lf, crlf) {
+        (Some(lf), Some(crlf)) if crlf < lf => Some(crlf + 4),
+        (Some(lf), _) => Some(lf + 2),
+        (None, Some(crlf)) => Some(crlf + 4),
+        (None, None) => None,
+    }
 }
 
 fn error_frame(message: &str) -> String {

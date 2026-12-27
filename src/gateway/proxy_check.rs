@@ -76,7 +76,7 @@ impl RuntimeController {
         target.set_query(None);
         target.set_fragment(None);
         let user_agent = if upstream::is_v1_upstream(&cfg.upstream.zen) {
-            "opencode/1.19.3".to_string()
+            crate::httpx::v1_user_agent()
         } else {
             crate::httpx::v2_user_agent()
         };

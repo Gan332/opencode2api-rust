@@ -6,6 +6,7 @@ use crate::identity;
 use crate::protocol::Protocol;
 use anyhow::{anyhow, Result};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use bytes::Bytes;
 use reqwest::Client;
 use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
@@ -151,7 +152,7 @@ pub fn build_request(
     payload: &crate::jsonutil::JMap,
 ) -> Result<reqwest::RequestBuilder> {
     let ids = identity::derive_request_ids(headers, payload, "gateway");
-    let prepared = prepare(target, &ids, body)?;
+    let prepared = prepare(target, &ids, Bytes::copy_from_slice(body))?;
     Ok(client
         .post(prepared.url)
         .headers(prepared.headers)
@@ -162,7 +163,7 @@ pub fn build_request(
 pub struct PreparedHttpRequest {
     pub url: Url,
     pub headers: HeaderMap,
-    pub body: Vec<u8>,
+    pub body: Bytes,
 }
 
 pub fn request_url(target: &Target) -> Result<Url> {
@@ -205,12 +206,13 @@ pub fn request_headers(target: &Target, ids: &identity::RequestIDs, _body: &[u8]
 pub fn prepare(
     target: &Target,
     ids: &identity::RequestIDs,
-    body: &[u8],
+    body: impl Into<Bytes>,
 ) -> Result<PreparedHttpRequest> {
+    let body = body.into();
     Ok(PreparedHttpRequest {
         url: request_url(target)?,
-        headers: request_headers(target, ids, body),
-        body: body.to_vec(),
+        headers: request_headers(target, ids, &body),
+        body,
     })
 }
 

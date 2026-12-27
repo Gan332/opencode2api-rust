@@ -267,7 +267,7 @@ async fn probe_attempt(
     };
     let mut attempt_ids = ids.clone();
     attempt_ids.request = identity::random_id("req", 16);
-    let prepared = match upstream::prepare(&target, &attempt_ids, &body) {
+    let prepared = match upstream::prepare(&target, &attempt_ids, body) {
         Ok(prepared) => prepared,
         Err(_) => {
             return ProbeResult {
@@ -291,7 +291,7 @@ async fn probe_attempt(
     };
     let sent = match tokio::time::timeout(
         Duration::from_secs(60),
-        send_prepared(gateway, &prepared, &egress),
+        send_prepared(gateway, prepared, &egress),
     )
     .await
     {

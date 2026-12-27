@@ -15,6 +15,7 @@ use crate::protocol::tools::ToolRenames;
 use crate::protocol::Protocol;
 use anyhow::{bail, Result};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub const MAX_SSE_FRAME_BYTES: usize = 16 << 20;
@@ -1779,6 +1780,38 @@ pub fn split_sse_frames(input: &str) -> Vec<(String, String)> {
     frames
 }
 
+/// Splits a complete SSE payload into event and data pairs without copying
+/// frames that use LF line endings.
+pub fn split_sse_frames_borrowed(input: &str) -> Vec<(Cow<'_, str>, Cow<'_, str>)> {
+    if input.contains("\r\n") {
+        return split_sse_frames(input)
+            .into_iter()
+            .map(|(event, data)| (Cow::Owned(event), Cow::Owned(data)))
+            .collect();
+    }
+    let mut frames = Vec::new();
+    for block in input.split("\n\n") {
+        let mut event = "";
+        let mut data_lines: Vec<&str> = Vec::new();
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("event:") {
+                event = rest.trim();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.trim_start());
+            }
+        }
+        if !data_lines.is_empty() {
+            let data = if data_lines.len() == 1 {
+                Cow::Borrowed(data_lines[0])
+            } else {
+                Cow::Owned(data_lines.join("\n"))
+            };
+            frames.push((Cow::Borrowed(event), data));
+        }
+    }
+    frames
+}
+
 /// Transcodes a complete upstream SSE body into a downstream SSE body.
 pub fn transcode_buffer(
     data: &[u8],
@@ -1791,7 +1824,7 @@ pub fn transcode_buffer(
     let mut parser = BridgeStreamParser::new(from);
     let mut emitter = BridgeStreamEncoder::new(to, model, renames);
     let mut output = String::new();
-    for (event_name, payload) in split_sse_frames(&text) {
+    for (event_name, payload) in split_sse_frames_borrowed(&text) {
         let events = match parser.parse(&event_name, &payload) {
             Ok(events) => events,
             Err(error) => {
@@ -1844,7 +1877,7 @@ pub fn collapse_stream(data: &[u8], protocol: Protocol, model: &str) -> Result<V
     let mut reasoning_index: Option<usize> = None;
     let mut terminated = false;
     let mut error: Option<String> = None;
-    for (event_name, payload) in split_sse_frames(&text) {
+    for (event_name, payload) in split_sse_frames_borrowed(&text) {
         let events = parser.parse(&event_name, &payload)?;
         for event in events {
             match event.kind.as_str() {
@@ -1964,7 +1997,7 @@ pub fn forward_buffer(
     let mut parser = BridgeStreamParser::new(protocol);
     let mut usage = Usage::default();
     let mut reported = false;
-    for (event_name, payload) in split_sse_frames(&text) {
+    for (event_name, payload) in split_sse_frames_borrowed(&text) {
         match parser.parse(&event_name, &payload) {
             Ok(events) => {
                 for event in events {

@@ -7,6 +7,7 @@
 use anyhow::{anyhow, bail, Result};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
+use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -31,6 +32,13 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 const MTU: usize = 1280;
 const TCP_RX_BUFFER: usize = 512 * 1024;
 const TCP_TX_BUFFER: usize = 256 * 1024;
+const DOMAIN_CACHE_TTL: StdDuration = StdDuration::from_secs(60);
+const DOMAIN_CACHE_LIMIT: usize = 128;
+
+#[allow(clippy::type_complexity)]
+static DOMAIN_CACHE: Lazy<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 const SOCKS_REPLY_SUCCEEDED: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 const SOCKS_REPLY_GENERAL_FAILURE: [u8; 10] = [5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
 const SOCKS_REPLY_HOST_UNREACHABLE: [u8; 10] = [5, 4, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -917,13 +925,15 @@ async fn handle_socks(mut client: tokio::net::TcpStream, tunnel: Arc<Tunnel>) ->
                 Vec::new()
             }
         }
-        SocksTarget::Domain(name) => match tokio::net::lookup_host((name.as_str(), port)).await {
+        SocksTarget::Domain(name) => match resolve_domain(&name).await {
             Ok(resolved) => resolved
-                .filter(|address| tunnel.accepts(address.ip()))
+                .into_iter()
+                .filter(|address| tunnel.accepts(*address))
+                .map(|address| SocketAddr::new(address, port))
                 .collect(),
             Err(error) => {
                 let _ = client.write_all(&SOCKS_REPLY_HOST_UNREACHABLE).await;
-                return Err(error.into());
+                return Err(error);
             }
         },
     };
@@ -956,6 +966,39 @@ fn ip_address(value: IpAddr) -> IpAddress {
         IpAddr::V4(address) => IpAddress::Ipv4(address.into()),
         IpAddr::V6(address) => IpAddress::Ipv6(address.into()),
     }
+}
+
+async fn resolve_domain(name: &str) -> Result<Vec<IpAddr>> {
+    {
+        let cache = DOMAIN_CACHE.lock();
+        if let Some((addresses, expires)) = cache.get(name) {
+            if *expires > Instant::now() {
+                return Ok(addresses.clone());
+            }
+        }
+    }
+    let resolved = tokio::net::lookup_host((name, 0u16))
+        .await
+        .map_err(|error| anyhow!("resolve {name}: {error}"))?;
+    let mut addresses = Vec::new();
+    for address in resolved {
+        if !addresses.contains(&address.ip()) {
+            addresses.push(address.ip());
+        }
+    }
+    if addresses.is_empty() {
+        bail!("resolve {name}: no addresses");
+    }
+    {
+        let mut cache = DOMAIN_CACHE.lock();
+        if cache.len() >= DOMAIN_CACHE_LIMIT && !cache.contains_key(name) {
+            if let Some(key) = cache.keys().next().cloned() {
+                let _ = cache.remove(&key);
+            }
+        }
+        cache.insert(name.to_string(), (addresses.clone(), Instant::now() + DOMAIN_CACHE_TTL));
+    }
+    Ok(addresses)
 }
 
 fn random_u16() -> u16 {

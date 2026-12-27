@@ -14,6 +14,7 @@ use rand::RngCore;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
@@ -24,14 +25,15 @@ use tokio::sync::mpsc;
 use tokio_util::io::StreamReader;
 use url::Url;
 
-pub use bun::{bun_request_head, BUN_COMMON_HEADERS};
+pub use bun::{bun_request_head, BUN_COMMON_HEADERS, V1_BUN_VERSION};
 
-pub const V2_CLIENT_VERSION: &str = "2.1.1";
-pub const V1_CLIENT_VERSION: &str = "1.19.3";
-pub const V1_BUN_VERSION: &str = "1.3.14";
+pub const V2_CLIENT_VERSION: &str = "2.6.7";
+pub const V1_CLIENT_VERSION: &str = "1.19.6";
 pub const V1_CHAT_SDK: &str = "4.0.23";
 pub const V1_RESPONSES_SDK: &str = "4.0.40";
 pub const V1_ANTHROPIC_SDK: &str = "4.0.46";
+
+const COMBINED_WRITE_LIMIT: usize = 16 * 1024;
 
 pub fn v2_user_agent() -> String {
     format!("opencode/latest/{V2_CLIENT_VERSION}/cli")
@@ -57,23 +59,95 @@ pub trait Dialer: Send + Sync {
     async fn dial(&self, address: &str) -> Result<BoxStream>;
 }
 
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_LIMIT: usize = 64;
+
+#[allow(clippy::type_complexity)]
+type DnsCache = parking_lot::Mutex<HashMap<String, (Vec<SocketAddr>, Instant)>>;
+
 pub struct DirectDialer {
     timeout: Duration,
+    dns: DnsCache,
 }
 
 impl DirectDialer {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            dns: parking_lot::Mutex::new(HashMap::new()),
+        }
     }
+
+    fn cached(&self, address: &str) -> Option<Vec<SocketAddr>> {
+        let mut cache = self.dns.lock();
+        let expired = match cache.get(address) {
+            Some((_, at)) => at.elapsed() > DNS_CACHE_TTL,
+            None => return None,
+        };
+        if expired {
+            let _ = cache.remove(address);
+            return None;
+        }
+        let (addresses, _) = cache.get(address)?;
+        Some(addresses.clone())
+    }
+
+    fn remember(&self, address: &str, addresses: &[SocketAddr]) {
+        let mut cache = self.dns.lock();
+        if cache.len() >= DNS_CACHE_LIMIT && !cache.contains_key(address) {
+            if let Some(key) = cache.keys().next().cloned() {
+                let _ = cache.remove(&key);
+            }
+        }
+        cache.insert(address.to_string(), (addresses.to_vec(), Instant::now()));
+    }
+
+    fn forget(&self, address: &str) {
+        let _ = self.dns.lock().remove(address);
+    }
+
+    async fn connect(&self, address: &str) -> Result<TcpStream> {
+        if let Some(addresses) = self.cached(address) {
+            if let Ok(stream) = try_connect(&addresses).await {
+                return Ok(stream);
+            }
+            self.forget(address);
+        }
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host(address)
+            .await
+            .with_context(|| format!("resolve {address}"))?
+            .collect();
+        if addresses.is_empty() {
+            bail!("resolve {address}: no addresses");
+        }
+        let stream = try_connect(&addresses)
+            .await
+            .with_context(|| format!("dial {address}"))?;
+        self.remember(address, &addresses);
+        Ok(stream)
+    }
+}
+
+async fn try_connect(addresses: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    let mut last = None;
+    for address in addresses {
+        match TcpStream::connect(*address).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no addresses to dial")
+    }))
 }
 
 #[async_trait::async_trait]
 impl Dialer for DirectDialer {
     async fn dial(&self, address: &str) -> Result<BoxStream> {
-        let stream = tokio::time::timeout(self.timeout, TcpStream::connect(address))
+        let result = tokio::time::timeout(self.timeout, self.connect(address))
             .await
-            .map_err(|_| anyhow!("dial {address}: timeout"))?
-            .with_context(|| format!("dial {address}"))?;
+            .map_err(|_| anyhow!("dial {address}: timeout"))?;
+        let stream = result?;
         let _ = stream.set_nodelay(true);
         Ok(Box::new(stream))
     }
@@ -369,9 +443,18 @@ impl Transport {
         head: &[u8],
         body: Option<&[u8]>,
     ) -> Result<(StatusCode, HeaderMap, BufReader<BoxStream>)> {
-        stream.write_all(head).await?;
-        if let Some(body) = body {
-            stream.write_all(body).await?;
+        match body {
+            Some(body) if head.len() + body.len() <= COMBINED_WRITE_LIMIT => {
+                let mut buffer = Vec::with_capacity(head.len() + body.len());
+                buffer.extend_from_slice(head);
+                buffer.extend_from_slice(body);
+                stream.write_all(&buffer).await?;
+            }
+            Some(body) => {
+                stream.write_all(head).await?;
+                stream.write_all(body).await?;
+            }
+            None => stream.write_all(head).await?,
         }
         stream.flush().await?;
 
@@ -625,8 +708,11 @@ async fn read_chunked(
     reader: &mut BufReader<BoxStream>,
     tx: &mpsc::Sender<Result<Bytes>>,
 ) -> Result<()> {
+    let mut line = Vec::new();
+    let mut trailer = Vec::new();
+    let mut buffer = vec![0u8; 16 * 1024];
     loop {
-        let mut line = Vec::new();
+        line.clear();
         let read = reader.read_until(b'\n', &mut line).await?;
         if read == 0 {
             bail!("unexpected end of chunked body");
@@ -642,7 +728,7 @@ async fn read_chunked(
             .map_err(|_| anyhow!("invalid chunk size {size_text:?}"))?;
         if size == 0 {
             loop {
-                let mut trailer = Vec::new();
+                trailer.clear();
                 let read = reader.read_until(b'\n', &mut trailer).await?;
                 if read == 0 || trailer == b"\r\n" || trailer == b"\n" {
                     break;
@@ -651,7 +737,6 @@ async fn read_chunked(
             return Ok(());
         }
         let mut remaining = size;
-        let mut buffer = vec![0u8; 16 * 1024];
         while remaining > 0 {
             let want = remaining.min(buffer.len());
             let read = reader.read(&mut buffer[..want]).await?;
@@ -865,8 +950,10 @@ fn split_host_port(address: &str) -> Result<(String, u16)> {
 }
 
 async fn read_response_head(reader: &mut BufReader<BoxStream>) -> Result<(StatusCode, HeaderMap)> {
+    let mut line = Vec::new();
+    let mut header_line = Vec::new();
     loop {
-        let mut line = Vec::new();
+        line.clear();
         if reader.read_until(b'\n', &mut line).await? == 0 {
             bail!("empty response");
         }
@@ -883,7 +970,7 @@ async fn read_response_head(reader: &mut BufReader<BoxStream>) -> Result<(Status
         let status = StatusCode::from_u16(code)?;
         let mut headers = HeaderMap::new();
         loop {
-            let mut header_line = Vec::new();
+            header_line.clear();
             let read = reader.read_until(b'\n', &mut header_line).await?;
             if read == 0 {
                 bail!("unexpected end of response headers");

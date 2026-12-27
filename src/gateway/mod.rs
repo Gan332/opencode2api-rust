@@ -48,6 +48,7 @@ use time::OffsetDateTime;
 const MAX_REQUEST_BODY: usize = 32 << 20;
 const MAX_RESPONSE_BODY: usize = 64 << 20;
 const WARP_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CACHED_PROXIES: usize = 64;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EffectiveListeners {
@@ -120,6 +121,21 @@ pub struct DebugKeyView {
     pub display: String,
 }
 
+fn prune_proxy_cache<T>(cache: &mut HashMap<String, (T, Instant)>, idle: Duration, limit: usize) {
+    let now = Instant::now();
+    cache.retain(|_, (_, last_used)| now.saturating_duration_since(*last_used) <= idle);
+    while cache.len() >= limit {
+        let oldest = cache
+            .iter()
+            .min_by_key(|(_, (_, last_used))| *last_used)
+            .map(|(key, _)| key.clone());
+        let Some(oldest) = oldest else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+}
+
 pub struct Gateway {
     pub cfg: Config,
     pub catalog: Arc<ModelCatalog>,
@@ -127,7 +143,8 @@ pub struct Gateway {
     pub monitor: Arc<Metrics>,
     pub client: reqwest::Client,
     pub bun_direct: Arc<crate::httpx::Transport>,
-    pub proxy_clients: parking_lot::Mutex<HashMap<String, reqwest::Client>>,
+    pub proxy_clients: parking_lot::Mutex<HashMap<String, (reqwest::Client, Instant)>>,
+    pub bun_proxies: parking_lot::Mutex<HashMap<String, (Arc<crate::httpx::Transport>, Instant)>>,
     pub warp: Option<Arc<crate::warp::Pool>>,
     pub transports: Arc<pool::ProxyTransports>,
     pub anonymous: Arc<pool::AnonymousNodes>,
@@ -176,8 +193,14 @@ async fn build_warp_pool(cfg: &Config, config_path: &str) -> Option<Arc<crate::w
 }
 
 impl Gateway {
+    fn idle_conn_timeout(&self) -> Duration {
+        Duration::from_secs(self.cfg.performance.idle_conn_timeout_seconds.max(1) as u64)
+    }
+
     pub fn proxy_client(&self, proxy_url: &str) -> Result<reqwest::Client> {
-        if let Some(client) = self.proxy_clients.lock().get(proxy_url) {
+        let mut cache = self.proxy_clients.lock();
+        if let Some((client, last_used)) = cache.get_mut(proxy_url) {
+            *last_used = Instant::now();
             return Ok(client.clone());
         }
         let proxy = reqwest::Proxy::all(proxy_url)
@@ -190,13 +213,27 @@ impl Gateway {
                 self.cfg.retry.timeout_seconds.max(1) as u64,
             )))
             .pool_max_idle_per_host(self.cfg.performance.max_idle_conns_per_host.max(1) as usize)
+            .pool_idle_timeout(self.idle_conn_timeout())
             .proxy(proxy)
             .build()
             .map_err(|error| anyhow!("build WARP HTTP client: {error}"))?;
-        self.proxy_clients
-            .lock()
-            .insert(proxy_url.to_string(), client.clone());
+        prune_proxy_cache(&mut cache, self.idle_conn_timeout(), MAX_CACHED_PROXIES);
+        cache.insert(proxy_url.to_string(), (client.clone(), Instant::now()));
         Ok(client)
+    }
+
+    pub fn bun_proxy(&self, proxy_url: &str) -> Result<Arc<crate::httpx::Transport>> {
+        let mut cache = self.bun_proxies.lock();
+        if let Some((transport, last_used)) = cache.get_mut(proxy_url) {
+            *last_used = Instant::now();
+            return Ok(transport.clone());
+        }
+        let proxy = url::Url::parse(proxy_url)
+            .map_err(|error| anyhow!("parse WARP SOCKS5 proxy: {error}"))?;
+        let transport = Arc::new(pool::build_bun_transport(&self.cfg, Some(proxy))?);
+        prune_proxy_cache(&mut cache, self.idle_conn_timeout(), MAX_CACHED_PROXIES);
+        cache.insert(proxy_url.to_string(), (transport.clone(), Instant::now()));
+        Ok(transport)
     }
 }
 
@@ -314,6 +351,9 @@ impl RuntimeController {
             ))
             .timeout(attempt_timeout)
             .pool_max_idle_per_host(cfg.performance.max_idle_conns_per_host.max(1) as usize)
+            .pool_idle_timeout(Duration::from_secs(
+                cfg.performance.idle_conn_timeout_seconds.max(1) as u64,
+            ))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let bun_direct = Arc::new(pool::build_bun_transport(cfg, None)?);
@@ -325,6 +365,7 @@ impl RuntimeController {
             client,
             bun_direct,
             proxy_clients: parking_lot::Mutex::new(HashMap::new()),
+            bun_proxies: parking_lot::Mutex::new(HashMap::new()),
             warp,
             transports,
             anonymous,
@@ -1121,15 +1162,15 @@ async fn acquire_egress(
 
 async fn send_prepared(
     gateway: &Gateway,
-    prepared: &upstream::PreparedHttpRequest,
+    prepared: upstream::PreparedHttpRequest,
     egress: &Egress,
 ) -> Result<SentResponse> {
     if egress.bun {
         let request = crate::httpx::Request {
             method: Method::POST,
-            url: prepared.url.clone(),
-            headers: prepared.headers.clone(),
-            body: Some(Bytes::copy_from_slice(&prepared.body)),
+            url: prepared.url,
+            headers: prepared.headers,
+            body: Some(prepared.body),
         };
         let response = if let Some(node) = egress.anonymous_node.as_ref() {
             let transport = node
@@ -1137,7 +1178,8 @@ async fn send_prepared(
                 .ok_or_else(|| anyhow!("the anonymous exit has no Bun transport"))?;
             transport.execute(request).await?
         } else if let Some(proxy) = egress.proxy.as_ref() {
-            pool::build_bun_transport(&gateway.cfg, Some(proxy.clone()))?
+            gateway
+                .bun_proxy(proxy.as_str())?
                 .execute(request)
                 .await?
         } else {
@@ -1157,9 +1199,9 @@ async fn send_prepared(
         },
     };
     let response = client
-        .post(prepared.url.clone())
-        .headers(prepared.headers.clone())
-        .body(prepared.body.clone())
+        .post(prepared.url)
+        .headers(prepared.headers)
+        .body(prepared.body)
         .send()
         .await?;
     let status =
@@ -1362,7 +1404,7 @@ async fn attempt(
         renames.mark_custom(&name);
     }
     let v1 = upstream::is_v1_upstream(&target.base_url);
-    let body = if (gateway.catalog.is_free_model(model) || target.anonymous)
+    let encoded_body = if (gateway.catalog.is_free_model(model) || target.anonymous)
         && target.protocol == Protocol::Chat
         && !v1
     {
@@ -1370,9 +1412,10 @@ async fn attempt(
     } else {
         serde_json::to_vec(&prepared)?
     };
+    let body = Bytes::from(encoded_body);
     let egress = acquire_egress(gateway, &target, model).await?;
-    let prepared = upstream::prepare(&target, ids, &body)?;
-    let sent = match send_prepared(gateway, &prepared, &egress).await {
+    let prepared = upstream::prepare(&target, ids, body.clone())?;
+    let sent = match send_prepared(gateway, prepared, &egress).await {
         Ok(sent) => sent,
         Err(error) => {
             if let (Some(pool), Some(lease)) = (gateway.warp.as_ref(), egress.lease.as_ref()) {

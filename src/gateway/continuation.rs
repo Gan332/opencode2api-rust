@@ -11,6 +11,7 @@ use crate::protocol::stream_resume::StreamResumer;
 use crate::protocol::Protocol;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use bytes::Bytes;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,7 +78,7 @@ pub struct GatewayStreamResumer {
     target: Target,
     ids: RequestIDs,
     catalog_model: String,
-    base_body: Vec<u8>,
+    base_body: Bytes,
     continuation_timeout: Duration,
 }
 
@@ -87,7 +88,7 @@ impl GatewayStreamResumer {
         target: Target,
         ids: RequestIDs,
         catalog_model: String,
-        base_body: Vec<u8>,
+        base_body: Bytes,
         continuation_timeout: Duration,
     ) -> Self {
         Self {
@@ -122,10 +123,10 @@ impl StreamResumer for GatewayStreamResumer {
             Ok(Ok(egress)) => egress,
             Ok(Err(_)) | Err(_) => return Ok(None),
         };
-        let prepared = upstream::prepare(&self.target, &self.ids, &body)?;
+        let prepared = upstream::prepare(&self.target, &self.ids, body)?;
         let sent = match tokio::time::timeout(
             deadline,
-            super::send_prepared(&self.gateway, &prepared, &egress),
+            super::send_prepared(&self.gateway, prepared, &egress),
         )
         .await
         {

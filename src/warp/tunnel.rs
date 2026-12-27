@@ -996,7 +996,10 @@ async fn resolve_domain(name: &str) -> Result<Vec<IpAddr>> {
                 let _ = cache.remove(&key);
             }
         }
-        cache.insert(name.to_string(), (addresses.clone(), Instant::now() + DOMAIN_CACHE_TTL));
+        cache.insert(
+            name.to_string(),
+            (addresses.clone(), Instant::now() + DOMAIN_CACHE_TTL),
+        );
     }
     Ok(addresses)
 }

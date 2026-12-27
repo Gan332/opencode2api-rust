@@ -317,9 +317,8 @@ fn v2_headers(headers: &mut HeaderMap, protocol: Protocol, ids: &identity::Reque
     }
 }
 
-static CLAUDE3_OR_OLDER: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"claude-(?:instant(?:-|$)|v?2(?:$|[-.:])|3(?:$|[-.]))").unwrap()
-});
+static CLAUDE3_OR_OLDER: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"claude-(?:instant(?:-|$)|v?2(?:$|[-.:])|3(?:$|[-.]))").unwrap());
 
 fn anthropic_supports_structured_output(model: &str) -> bool {
     const SUPPORTED: [&str; 11] = [
@@ -401,8 +400,7 @@ fn v1_anthropic_betas(body: &[u8]) -> String {
             .and_then(serde_json::Value::as_array)
             .is_some_and(|edits| {
                 edits.iter().any(|edit| {
-                    edit.get("type").and_then(serde_json::Value::as_str)
-                        == Some("compact_20260112")
+                    edit.get("type").and_then(serde_json::Value::as_str) == Some("compact_20260112")
                 })
             });
         if has_compact {
@@ -450,10 +448,7 @@ fn v1_anthropic_betas(body: &[u8]) -> String {
         .get("model")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if let Some(tools) = payload
-        .get("tools")
-        .and_then(serde_json::Value::as_array)
-    {
+    if let Some(tools) = payload.get("tools").and_then(serde_json::Value::as_array) {
         for tool in tools {
             let Some(tool) = tool.as_object() else {
                 continue;
@@ -580,21 +575,30 @@ mod tests {
 
         let mut url = Url::parse("https://example.test/zen/go/v1/messages?beta=true&x=1").unwrap();
         with_anthropic_beta(&mut url);
-        assert_eq!(query_pairs(&url), vec![
-            ("beta".to_string(), "true".to_string()),
-            ("x".to_string(), "1".to_string())
-        ]);
+        assert_eq!(
+            query_pairs(&url),
+            vec![
+                ("beta".to_string(), "true".to_string()),
+                ("x".to_string(), "1".to_string())
+            ]
+        );
 
         let mut url = Url::parse("https://example.test/zen/go/v1/messages?x=1").unwrap();
         with_anthropic_beta(&mut url);
-        assert_eq!(query_pairs(&url), vec![
-            ("x".to_string(), "1".to_string()),
-            ("beta".to_string(), "true".to_string())
-        ]);
+        assert_eq!(
+            query_pairs(&url),
+            vec![
+                ("x".to_string(), "1".to_string()),
+                ("beta".to_string(), "true".to_string())
+            ]
+        );
 
         let mut url = Url::parse("https://example.test/zen/go/v1/messages?beta=false").unwrap();
         with_anthropic_beta(&mut url);
-        assert_eq!(query_pairs(&url), vec![("beta".to_string(), "true".to_string())]);
+        assert_eq!(
+            query_pairs(&url),
+            vec![("beta".to_string(), "true".to_string())]
+        );
     }
 
     #[test]
@@ -638,13 +642,17 @@ mod tests {
     #[test]
     fn anthropic_betas_mirror_sdk_model_and_tool_rules() {
         let structured = |model: &str| {
-            let body = format!(
-                r#"{{"model":"{model}","tools":[{{"type":"custom"}}]}}"#
-            );
+            let body = format!(r#"{{"model":"{model}","tools":[{{"type":"custom"}}]}}"#);
             v1_anthropic_betas(body.as_bytes())
         };
-        assert_eq!(structured("claude-sonnet-4-5"), "structured-outputs-2025-11-13");
-        assert_eq!(structured("claude-opus-4-1"), "structured-outputs-2025-11-13");
+        assert_eq!(
+            structured("claude-sonnet-4-5"),
+            "structured-outputs-2025-11-13"
+        );
+        assert_eq!(
+            structured("claude-opus-4-1"),
+            "structured-outputs-2025-11-13"
+        );
         assert_eq!(structured("claude-sonnet-4-20250514"), "");
         assert_eq!(structured("claude-3-5-sonnet"), "");
         assert_eq!(structured("claude-3-haiku-20240307"), "");
@@ -652,7 +660,9 @@ mod tests {
         assert_eq!(structured("claude-2.1"), "");
         assert_eq!(structured("gpt-4o"), "");
         assert_eq!(
-            v1_anthropic_betas(br#"{"model":"gpt-4o","tools":[{"type":"custom","input_examples":[{}]}]}"#),
+            v1_anthropic_betas(
+                br#"{"model":"gpt-4o","tools":[{"type":"custom","input_examples":[{}]}]}"#
+            ),
             "advanced-tool-use-2025-11-20"
         );
         assert_eq!(
@@ -660,7 +670,9 @@ mod tests {
             "server-side-fallback-2026-06-01"
         );
         assert_eq!(
-            v1_anthropic_betas(br#"{"model":"claude-sonnet-4-5","tools":[{"type":"code_execution_20250522"}]}"#),
+            v1_anthropic_betas(
+                br#"{"model":"claude-sonnet-4-5","tools":[{"type":"code_execution_20250522"}]}"#
+            ),
             "code-execution-2025-05-22"
         );
         assert_eq!(v1_anthropic_betas(b"not json"), "");
@@ -699,7 +711,8 @@ mod tests {
     #[test]
     fn v2_anthropic_keeps_fixed_beta_and_omits_v1_headers() {
         let target = anthropic_target("https://opencode.ai/zen/go");
-        let body = br#"{"model":"claude-sonnet-4-5","tools":[{"type":"custom","input_examples":[{}]}]}"#;
+        let body =
+            br#"{"model":"claude-sonnet-4-5","tools":[{"type":"custom","input_examples":[{}]}]}"#;
         let ids = ids();
         let headers = request_headers(&target, &ids, body);
         assert_eq!(
@@ -707,9 +720,18 @@ mod tests {
             "interleaved-thinking-2025-05-14"
         );
         assert!(headers.get("x-opencode-request").is_none());
-        assert_eq!(header_value(&headers, "x-session-affinity"), ids.session.as_str());
-        assert_eq!(header_value(&headers, "x-opencode-session"), ids.session.as_str());
-        assert_eq!(header_value(&headers, "x-opencode-session-id"), ids.session.as_str());
+        assert_eq!(
+            header_value(&headers, "x-session-affinity"),
+            ids.session.as_str()
+        );
+        assert_eq!(
+            header_value(&headers, "x-opencode-session"),
+            ids.session.as_str()
+        );
+        assert_eq!(
+            header_value(&headers, "x-opencode-session-id"),
+            ids.session.as_str()
+        );
         assert_eq!(header_value(&headers, "x-api-key"), "public");
         assert_eq!(header_value(&headers, "anthropic-version"), "2023-06-01");
     }

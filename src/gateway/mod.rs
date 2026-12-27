@@ -1178,10 +1178,7 @@ async fn send_prepared(
                 .ok_or_else(|| anyhow!("the anonymous exit has no Bun transport"))?;
             transport.execute(request).await?
         } else if let Some(proxy) = egress.proxy.as_ref() {
-            gateway
-                .bun_proxy(proxy.as_str())?
-                .execute(request)
-                .await?
+            gateway.bun_proxy(proxy.as_str())?.execute(request).await?
         } else {
             gateway.bun_direct.execute(request).await?
         };

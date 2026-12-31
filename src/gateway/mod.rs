@@ -134,6 +134,7 @@ pub struct Gateway {
     pub client: reqwest::Client,
     pub bun_direct: Arc<crate::httpx::Transport>,
     pub proxy_clients: parking_lot::Mutex<HashMap<String, reqwest::Client>>,
+    pub proxy_bun: parking_lot::Mutex<HashMap<String, Arc<crate::httpx::Transport>>>,
     pub warp: Option<Arc<crate::warp::Pool>>,
     pub transports: Arc<pool::ProxyTransports>,
     pub anonymous: Arc<pool::AnonymousNodes>,

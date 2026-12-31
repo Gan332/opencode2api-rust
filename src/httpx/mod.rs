@@ -26,7 +26,7 @@ use url::Url;
 
 pub use bun::{bun_request_head, BUN_COMMON_HEADERS};
 
-pub const V2_CLIENT_VERSION: &str = "2.1.1";
+pub const V2_CLIENT_VERSION: &str = "2.6.7";
 pub const V1_CLIENT_VERSION: &str = "1.19.3";
 pub const V1_BUN_VERSION: &str = "1.3.14";
 pub const V1_CHAT_SDK: &str = "4.0.23";

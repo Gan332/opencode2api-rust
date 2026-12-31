@@ -6,7 +6,9 @@ use crate::identity;
 use crate::protocol::Protocol;
 use anyhow::{anyhow, Result};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use rand::RngCore;
 use reqwest::Client;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
@@ -256,6 +258,24 @@ fn v1_headers(headers: &mut HeaderMap, protocol: Protocol, ids: &identity::Reque
     }
 }
 
+fn trace_headers(ids: &identity::RequestIDs) -> (String, String) {
+    let mut hasher = Sha256::new();
+    hasher.update(b"opencode-trace\0");
+    hasher.update(ids.session.as_bytes());
+    let digest = hasher.finalize();
+    let trace = hex::encode(&digest[..16]);
+    let mut span = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut span);
+    let mut parent = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut parent);
+    let span = hex::encode(span);
+    let parent = hex::encode(parent);
+    (
+        format!("{trace}-{span}-1-{parent}"),
+        format!("00-{trace}-{span}-01"),
+    )
+}
+
 fn v2_headers(headers: &mut HeaderMap, protocol: Protocol, ids: &identity::RequestIDs) {
     let mut root = ids.session.clone();
     if !ids.parent_session.is_empty() {
@@ -269,6 +289,9 @@ fn v2_headers(headers: &mut HeaderMap, protocol: Protocol, ids: &identity::Reque
     set_header(headers, "x-opencode-client", "cli");
     set_header(headers, "x-session-affinity", &root);
     set_header(headers, "X-Session-Id", &root);
+    let (b3, traceparent) = trace_headers(ids);
+    set_header(headers, "b3", &b3);
+    set_header(headers, "traceparent", &traceparent);
     set_header(headers, "x-opencode-session", &root);
     set_header(headers, "x-opencode-session-id", &child);
     set_header(headers, "User-Agent", &httpx::v2_user_agent());

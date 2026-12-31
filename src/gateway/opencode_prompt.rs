@@ -7,7 +7,8 @@ use crate::protocol::Protocol;
 const PROMPT_V1: &str = include_str!("assets/opencode_prompt_v1.txt");
 const PROMPT_V2: &str = include_str!("assets/opencode_prompt_v2.txt");
 
-const PROMPT_MARKER: &str = "You are opencode, an interactive CLI tool";
+const PROMPT_MARKER_V1: &str = "You are opencode, an interactive CLI tool";
+const PROMPT_MARKER_V2: &str = "You are an AI agent running in OpenCode, a coding agent harness.";
 
 const OPENCODE_SKILLS: &str = "Skills provide specialized instructions and workflows for specific tasks.
 Use the skill tool to load a skill when a task matches its description.
@@ -19,11 +20,9 @@ Use the skill tool to load a skill when a task matches its description.
   </skill>
 </available_skills>";
 
-pub fn environment(model: &str, environment: Option<&PromptEnvironmentConfig>) -> String {
-    let mut api_model = model.trim_start_matches("opencode/").trim().to_string();
-    if api_model.is_empty() {
-        api_model = "unknown".to_string();
-    }
+fn environment_fields(
+    environment: Option<&PromptEnvironmentConfig>,
+) -> (String, String, String, String) {
     let mut directory = "unknown".to_string();
     let mut workspace = "unknown".to_string();
     let mut platform = "unknown".to_string();
@@ -42,11 +41,49 @@ pub fn environment(model: &str, environment: Option<&PromptEnvironmentConfig>) -
             git_repo = if value { "yes" } else { "no" }.to_string();
         }
     }
-    let today = OffsetDateTime::now_utc()
+    (directory, workspace, platform, git_repo)
+}
+
+fn today_utc() -> String {
+    OffsetDateTime::now_utc()
         .format(&time::macros::format_description!(
             "[weekday repr:short] [month repr:short] [day padding:zero] [year]"
         ))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn model_id(model: &str) -> String {
+    let trimmed = model.trim_start_matches("opencode/").trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn model_name(model_id: &str) -> String {
+    let mut name = String::new();
+    for part in model_id.split('-').filter(|part| !part.is_empty()) {
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            name.extend(first.to_uppercase());
+            name.extend(chars);
+        }
+    }
+    if name.is_empty() {
+        model_id.to_string()
+    } else {
+        name
+    }
+}
+
+pub fn environment(model: &str, environment: Option<&PromptEnvironmentConfig>) -> String {
+    let api_model = model_id(model);
+    let (directory, workspace, platform, git_repo) = environment_fields(environment);
+    let today = today_utc();
     [
         format!(
             "You are powered by the model named {api_model}. The exact model ID is opencode/{api_model}"
@@ -63,18 +100,37 @@ pub fn environment(model: &str, environment: Option<&PromptEnvironmentConfig>) -
     .join("\n")
 }
 
+fn v2_prompt(model: &str, environment: Option<&PromptEnvironmentConfig>) -> String {
+    let api_model = model_id(model);
+    let name = model_name(&api_model);
+    let (directory, workspace, platform, git_repo) = environment_fields(environment);
+    let today = today_utc();
+    PROMPT_V2
+        .replace("__OC_MODEL_NAME__", &name)
+        .replace("__OC_PROVIDER_ID__", "opencode")
+        .replace("__OC_MODEL_ID__", &api_model)
+        .replace("__OC_TODAY__", &today)
+        .replace("__OC_DIRECTORY__", &directory)
+        .replace("__OC_WORKSPACE__", &workspace)
+        .replace("__OC_GIT_REPO__", &git_repo)
+        .replace("__OC_PLATFORM__", &platform)
+}
+
 pub fn system_prompt(
     model: &str,
     v1: bool,
     environment: Option<&PromptEnvironmentConfig>,
 ) -> String {
-    let base = if v1 { PROMPT_V1 } else { PROMPT_V2 };
-    format!(
-        "{}{}\n{}",
-        base,
-        self::environment(model, environment),
-        OPENCODE_SKILLS
-    )
+    if v1 {
+        format!(
+            "{}{}\n{}",
+            PROMPT_V1,
+            self::environment(model, environment),
+            OPENCODE_SKILLS
+        )
+    } else {
+        v2_prompt(model, environment)
+    }
 }
 
 pub fn inject_official_prompt(
@@ -213,5 +269,5 @@ fn fragments(value: &Value) -> Vec<String> {
 fn carries_prompt(value: &Value) -> bool {
     fragments(value)
         .iter()
-        .any(|part| part.contains(PROMPT_MARKER))
+        .any(|part| part.contains(PROMPT_MARKER_V1) || part.contains(PROMPT_MARKER_V2))
 }

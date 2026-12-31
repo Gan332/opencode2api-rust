@@ -12,9 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 const V2_JSON: &[u8] = include_bytes!("assets/opencode_tools.json");
 const V1_JSON: &[u8] = include_bytes!("assets/opencode_tools_v1.json");
 
-const V2_ORDER: [&str; 13] = [
+const V2_ORDER: [&str; 12] = [
     "edit",
-    "execute",
     "glob",
     "grep",
     "question",
@@ -25,7 +24,7 @@ const V2_ORDER: [&str; 13] = [
     "webfetch",
     "websearch",
     "write",
-    "patch",
+    "execute",
 ];
 
 #[derive(Clone, Debug, Default)]

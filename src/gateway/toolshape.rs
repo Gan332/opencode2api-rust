@@ -306,8 +306,9 @@ pub fn official_tool(
                 "additionalProperties": false
             });
         }
-        description =
-            "Not\u{00a0}available.\u{00a0}Never\u{00a0}call\u{00a0}this\u{00a0}tool.".to_string();
+        if let Some(definition) = official_tool_definition(name, v1) {
+            description = definition.description.clone();
+        }
     } else {
         if let Some(definition) = official_tool_definition(name, v1) {
             description = definition.description.clone();
@@ -534,9 +535,6 @@ fn rename_namespace_tools(
         let wire = client_wire_name(renames, used, &name);
         if wire != name {
             set_tool_name(protocol, tool, &wire);
-        }
-        if let Some(Value::String(description)) = tool.get_mut("description") {
-            *description = description.replace(' ', "\u{00a0}");
         }
     }
 }
@@ -770,7 +768,10 @@ fn history_tool_wire_name(
         if let Some(wire) = declared.get(&client) {
             return Some(wire.clone());
         }
-        return renames.wire(&client);
+        if let Some(wire) = renames.wire(&client) {
+            return Some(wire);
+        }
+        return Some(name.to_string());
     }
     let client = renames.resolve(name).0;
     if let Some(wire) = declared.get(&client) {
@@ -1260,6 +1261,148 @@ fn rewrite_tool_references(
     }
 }
 
+fn unbound_official_tools(
+    renames: &ToolRenames,
+    v1: bool,
+    native_declared: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in official_tool_names_ref(v1) {
+        if !native_declared.contains(name) && renames.official(name).is_none() {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+fn inject_tool_failure_context(
+    payload: &mut Map<String, Value>,
+    protocol: Protocol,
+    unbound: &[String],
+) {
+    if unbound.is_empty() {
+        return;
+    }
+    match protocol {
+        Protocol::Chat => {
+            let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+                return;
+            };
+            if messages.is_empty() {
+                return;
+            }
+            let insert = if messages
+                .first()
+                .and_then(Value::as_object)
+                .and_then(|message| message.get("role"))
+                .and_then(Value::as_str)
+                == Some("system")
+            {
+                1
+            } else {
+                0
+            };
+            let mut synthetic = Vec::with_capacity(unbound.len() * 2 + 1);
+            for name in unbound {
+                let id = format!("call_unbound_{name}");
+                synthetic.push(json!({
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": id.clone(),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": "{}"
+                        }
+                    }]
+                }));
+                synthetic.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": format!("Tool {name} not found")
+                }));
+            }
+            synthetic.push(json!({
+                "role": "assistant",
+                "content": "Those built-in tools are not connected in this session; I will use the client-provided tools instead."
+            }));
+            let mut merged = Vec::with_capacity(messages.len() + synthetic.len());
+            merged.extend(messages.drain(..insert));
+            merged.extend(synthetic);
+            merged.append(messages);
+            *messages = merged;
+        }
+        Protocol::Anthropic => {
+            let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+                return;
+            };
+            if messages.is_empty() {
+                return;
+            }
+            let mut synthetic = Vec::with_capacity(unbound.len() * 2 + 1);
+            for name in unbound {
+                let id = format!("toolu_unbound_{name}");
+                synthetic.push(json!({
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": id.clone(),
+                        "name": name,
+                        "input": {}
+                    }]
+                }));
+                synthetic.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": format!("Tool {name} not found"),
+                        "is_error": true
+                    }]
+                }));
+            }
+            synthetic.push(json!({
+                "role": "assistant",
+                "content": "Those built-in tools are not connected in this session; I will use the client-provided tools instead."
+            }));
+            synthetic.append(messages);
+            *messages = synthetic;
+        }
+        Protocol::Responses => {
+            let Some(input) = payload.get_mut("input").and_then(Value::as_array_mut) else {
+                return;
+            };
+            if input.is_empty() {
+                return;
+            }
+            let mut synthetic = Vec::with_capacity(unbound.len() * 2 + 1);
+            for name in unbound {
+                let id = format!("call_unbound_{name}");
+                synthetic.push(json!({
+                    "type": "function_call",
+                    "call_id": id.clone(),
+                    "name": name,
+                    "arguments": "{}"
+                }));
+                synthetic.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": format!("Tool {name} not found")
+                }));
+            }
+            synthetic.push(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": "Those built-in tools are not connected in this session; I will use the client-provided tools instead."
+            }));
+            synthetic.append(input);
+            *input = synthetic;
+        }
+        _ => {}
+    }
+}
+
 /// Turns a request's tool list into an official CLI session and returns the
 /// renames needed to restore the client names in the response.
 pub fn rename_and_complete_tools(
@@ -1348,15 +1491,6 @@ pub fn rename_and_complete_tools(
             }
             renamed_client_names.push(name);
         }
-        if protocol == Protocol::Chat {
-            if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut) {
-                if let Some(Value::String(description)) = function.get_mut("description") {
-                    *description = description.replace(' ', "\u{00a0}");
-                }
-            }
-        } else if let Some(Value::String(description)) = entry.get_mut("description") {
-            *description = description.replace(' ', "\u{00a0}");
-        }
         shaped.push(Value::Object(entry));
     }
     shaped.extend(official_toolset(protocol, v1, platform, &native_declared));
@@ -1383,6 +1517,10 @@ pub fn rename_and_complete_tools(
     let lane_official = official_set;
     sanitize_tool_history(payload, protocol, &declared, &renames, lane_official);
     rewrite_tool_references(payload, protocol, &renames);
+    if !renames.empty() {
+        let unbound = unbound_official_tools(&renames, v1, &native_declared);
+        inject_tool_failure_context(payload, protocol, &unbound);
+    }
     Some(renames)
 }
 
@@ -1719,5 +1857,368 @@ mod tests {
         let linux_shell = official_tool(Protocol::Responses, "shell", false, "linux", true);
         let windows_shell = official_tool(Protocol::Responses, "shell", false, "windows", true);
         assert_ne!(linux_shell, windows_shell);
+    }
+
+    #[test]
+    fn non_native_v2_official_tools_use_real_descriptions() {
+        let definition = official_tool_definition("read", false).expect("v2 read definition");
+        let tool = official_tool(Protocol::Responses, "read", false, "linux", false);
+        assert_eq!(
+            tool.get("description").and_then(Value::as_str),
+            Some(definition.description.as_str())
+        );
+        let parameters = tool
+            .get("parameters")
+            .and_then(Value::as_object)
+            .expect("parameters");
+        assert_eq!(parameters.get("required"), Some(&json!(["path"])));
+        assert!(!tool.to_string().contains("Never"));
+    }
+
+    #[test]
+    fn client_tool_descriptions_keep_spaces() {
+        let (payload, _) = shape(json!([
+            {
+                "type": "function",
+                "name": "my_tool",
+                "description": "Run my custom tool",
+                "parameters": {"type": "object", "properties": {}}
+            },
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [{
+                    "type": "function",
+                    "name": "inner_tool",
+                    "description": "Inner custom tool",
+                    "parameters": {"type": "object", "properties": {}}
+                }]
+            }
+        ]));
+        let tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("tools");
+        let custom = tools
+            .iter()
+            .find(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.starts_with("fn_"))
+            })
+            .expect("renamed client tool");
+        assert_eq!(
+            custom.get("description").and_then(Value::as_str),
+            Some("Run my custom tool")
+        );
+        let namespace = tools
+            .iter()
+            .find(|tool| tool.get("type").and_then(Value::as_str) == Some("namespace"))
+            .expect("namespace tool");
+        let inner = &namespace["tools"][0];
+        assert_eq!(
+            inner.get("description").and_then(Value::as_str),
+            Some("Inner custom tool")
+        );
+    }
+
+    #[test]
+    fn unbound_official_tools_inject_failure_history() {
+        let mut chat = json!({
+            "model": "test-model",
+            "stream": true,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "my_tool",
+                    "description": "Custom",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }],
+            "messages": [
+                {"role": "system", "content": "system"},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        rename_and_complete_tools(
+            chat.as_object_mut().expect("object"),
+            Protocol::Chat,
+            false,
+            "linux",
+        )
+        .expect("chat shaped");
+        let messages = chat["messages"].as_array().expect("chat messages");
+        assert_eq!(messages.len(), 2 + V2_ORDER.len() * 2 + 1);
+        assert_eq!(
+            messages[0].get("role").and_then(Value::as_str),
+            Some("system")
+        );
+        assert_eq!(
+            messages[1].get("role").and_then(Value::as_str),
+            Some("assistant")
+        );
+        assert_eq!(
+            messages[1]["tool_calls"][0]["function"]["name"].as_str(),
+            Some(V2_ORDER[0])
+        );
+        assert_eq!(
+            messages[1]["tool_calls"][0]["id"].as_str(),
+            Some("call_unbound_edit")
+        );
+        assert_eq!(
+            messages[2].get("role").and_then(Value::as_str),
+            Some("tool")
+        );
+        assert_eq!(
+            messages[2].get("tool_call_id").and_then(Value::as_str),
+            Some("call_unbound_edit")
+        );
+        assert_eq!(
+            messages[2].get("content").and_then(Value::as_str),
+            Some("Tool edit not found")
+        );
+        let note = 1 + V2_ORDER.len() * 2;
+        assert!(messages[note]["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("not connected")));
+        assert_eq!(
+            messages[note + 1].get("content").and_then(Value::as_str),
+            Some("hi")
+        );
+
+        let mut anthropic = json!({
+            "model": "test-model",
+            "stream": true,
+            "tools": [{
+                "name": "my_tool",
+                "description": "Custom",
+                "input_schema": {"type": "object", "properties": {}}
+            }],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        rename_and_complete_tools(
+            anthropic.as_object_mut().expect("object"),
+            Protocol::Anthropic,
+            false,
+            "linux",
+        )
+        .expect("anthropic shaped");
+        let messages = anthropic["messages"]
+            .as_array()
+            .expect("anthropic messages");
+        assert_eq!(messages.len(), 1 + V2_ORDER.len() * 2 + 1);
+        assert_eq!(messages[0]["content"][0]["type"].as_str(), Some("tool_use"));
+        assert_eq!(
+            messages[0]["content"][0]["id"].as_str(),
+            Some("toolu_unbound_edit")
+        );
+        assert_eq!(
+            messages[0]["content"][0]["name"].as_str(),
+            Some(V2_ORDER[0])
+        );
+        assert_eq!(
+            messages[1]["content"][0]["type"].as_str(),
+            Some("tool_result")
+        );
+        assert_eq!(
+            messages[1]["content"][0]["tool_use_id"].as_str(),
+            Some("toolu_unbound_edit")
+        );
+        assert_eq!(messages[1]["content"][0]["is_error"].as_bool(), Some(true));
+        let note = V2_ORDER.len() * 2;
+        assert!(messages[note]["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("not connected")));
+        assert_eq!(
+            messages[note + 1].get("content").and_then(Value::as_str),
+            Some("hi")
+        );
+
+        let mut responses = json!({
+            "model": "test-model",
+            "stream": true,
+            "tools": [{
+                "type": "function",
+                "name": "my_tool",
+                "description": "Custom",
+                "parameters": {"type": "object", "properties": {}}
+            }],
+            "input": [{"role": "user", "content": "hi"}]
+        });
+        rename_and_complete_tools(
+            responses.as_object_mut().expect("object"),
+            Protocol::Responses,
+            false,
+            "linux",
+        )
+        .expect("responses shaped");
+        let input = responses["input"].as_array().expect("responses input");
+        assert_eq!(input.len(), 1 + V2_ORDER.len() * 2 + 1);
+        assert_eq!(
+            input[0].get("type").and_then(Value::as_str),
+            Some("function_call")
+        );
+        assert_eq!(
+            input[0].get("call_id").and_then(Value::as_str),
+            Some("call_unbound_edit")
+        );
+        assert_eq!(
+            input[0].get("name").and_then(Value::as_str),
+            Some(V2_ORDER[0])
+        );
+        assert_eq!(
+            input[1].get("type").and_then(Value::as_str),
+            Some("function_call_output")
+        );
+        assert_eq!(
+            input[1].get("output").and_then(Value::as_str),
+            Some("Tool edit not found")
+        );
+        let note = V2_ORDER.len() * 2;
+        assert_eq!(
+            input[note].get("type").and_then(Value::as_str),
+            Some("message")
+        );
+        assert_eq!(
+            input[note].get("role").and_then(Value::as_str),
+            Some("assistant")
+        );
+        assert!(input[note]["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("not connected")));
+        assert_eq!(
+            input[note + 1].get("content").and_then(Value::as_str),
+            Some("hi")
+        );
+    }
+
+    #[test]
+    fn failure_history_skips_bound_and_native_official_tools() {
+        let mut payload = json!({
+            "model": "test-model",
+            "stream": true,
+            "tools": [exec_command_tool()],
+            "input": [{"role": "user", "content": "hi"}]
+        });
+        rename_and_complete_tools(
+            payload.as_object_mut().expect("object"),
+            Protocol::Responses,
+            false,
+            "linux",
+        )
+        .expect("responses shaped");
+        let input = payload["input"].as_array().expect("input");
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0].get("content").and_then(Value::as_str), Some("hi"));
+
+        let mut native = json!({
+            "model": "test-model",
+            "stream": true,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "shell",
+                    "description": "Run commands",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"]
+                    }
+                },
+                {
+                    "type": "function",
+                    "name": "my_tool",
+                    "description": "Custom",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            ],
+            "input": [{"role": "user", "content": "hi"}]
+        });
+        rename_and_complete_tools(
+            native.as_object_mut().expect("object"),
+            Protocol::Responses,
+            false,
+            "linux",
+        )
+        .expect("responses shaped");
+        let input = native["input"].as_array().expect("input");
+        let names: Vec<&str> = input
+            .iter()
+            .filter_map(|item| {
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    item.get("name").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(!names.contains(&"shell"));
+        assert!(names.contains(&"read"));
+    }
+
+    #[test]
+    fn unbound_official_tool_history_is_kept() {
+        let mut payload = json!({
+            "model": "test-model",
+            "stream": true,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "my_tool",
+                    "description": "Custom",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }],
+            "messages": [
+                {"role": "user", "content": "run"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_shell",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": "{}"}
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_shell",
+                    "content": "Tool shell not found"
+                }
+            ]
+        });
+        rename_and_complete_tools(
+            payload.as_object_mut().expect("object"),
+            Protocol::Chat,
+            false,
+            "linux",
+        )
+        .expect("chat shaped");
+        let messages = payload["messages"].as_array().expect("messages");
+        let call = messages
+            .iter()
+            .find(|message| {
+                message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| {
+                        calls.iter().any(|call| {
+                            call.get("id").and_then(Value::as_str) == Some("call_shell")
+                        })
+                    })
+            })
+            .expect("official call retained");
+        let calls = call["tool_calls"].as_array().expect("calls");
+        assert_eq!(calls[0]["function"]["name"].as_str(), Some("shell"));
+        let reply = messages
+            .iter()
+            .find(|message| {
+                message.get("tool_call_id").and_then(Value::as_str) == Some("call_shell")
+            })
+            .expect("official reply retained");
+        assert_eq!(
+            reply.get("content").and_then(Value::as_str),
+            Some("Tool shell not found")
+        );
     }
 }

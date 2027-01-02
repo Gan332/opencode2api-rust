@@ -166,7 +166,7 @@
           </div>
         </header>
 
-        <main id="main">
+        <main id="main" tabindex="-1">
           <div id="restart-notice" class="notice hidden" role="status"></div>
 
           <section id="page-overview" class="page">
@@ -519,7 +519,10 @@
                 />
                 <button id="log-pause" class="btn btn-sm btn-ghost" data-i18n="logs.pause">暂停</button>
               </div>
-              <div id="log-list" class="logs"></div>
+              <div class="logs-wrap">
+                <div id="log-list" class="logs"></div>
+                <button id="log-latest" class="btn btn-sm log-latest hidden" type="button" data-i18n="logs.latest">回到最新</button>
+              </div>
             </div>
             <div data-panel="route" class="stack hidden" role="tabpanel">
               <section class="section">
@@ -870,6 +873,7 @@
                   <input id="rotation-timeout" type="number" min="1" max="300" value="30" required />
                 </div>
                 <div class="actions">
+                  <span id="rotation-dirty" class="unsaved-indicator hidden" role="status" data-i18n="common.unsaved">有未保存的修改</span>
                   <button id="rotation-save" class="btn btn-sm btn-primary" data-i18n="rotation.save">
                     保存别名与顺序
                   </button>
@@ -1165,11 +1169,13 @@
                     </div>
                     <div class="field">
                       <label for="c-protocols" data-i18n="config.upstream.protocols">模型协议覆盖（JSON）</label>
-                      <textarea id="c-protocols" spellcheck="false">{}</textarea>
+                      <textarea id="c-protocols" spellcheck="false" aria-describedby="c-protocols-error">{}</textarea>
+                      <p id="c-protocols-error" class="field-error hidden" role="alert"></p>
                     </div>
                     <div class="field">
                       <label for="c-model-aliases" data-i18n="config.upstream.aliases">模型公开别名（JSON：公开名 → 上游 ID）</label>
-                      <textarea id="c-model-aliases" spellcheck="false">{}</textarea>
+                      <textarea id="c-model-aliases" spellcheck="false" aria-describedby="c-model-aliases-error">{}</textarea>
+                      <p id="c-model-aliases-error" class="field-error hidden" role="alert"></p>
                     </div>
                     <div class="field full">
                       <label class="check">
@@ -1231,7 +1237,9 @@
                         id="c-reasoning-by-model"
                         spellcheck="false"
                         placeholder='{"model-id":"high"}'
+                        aria-describedby="c-reasoning-by-model-error"
                       ></textarea>
+                      <p id="c-reasoning-by-model-error" class="field-error hidden" role="alert"></p>
                       <p class="section-caption" data-i18n="config.reasoning.byModelNote">
                         值可为 minimal、low、medium、high、xhigh、max 或 none；空对象表示不覆盖。
                       </p>
@@ -1331,6 +1339,7 @@
               </div>
 
               <div class="sticky-actions">
+                <span id="config-dirty" class="unsaved-indicator hidden" role="status" data-i18n="common.unsaved">有未保存的修改</span>
                 <button id="reload-config" type="button" class="btn btn-sm btn-ghost" data-i18n="config.reload">
                   从磁盘重载
                 </button>

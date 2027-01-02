@@ -1,9 +1,8 @@
 /* Page layouts: login, dashboards, charts, logs, playground and rotation. */
 .config-warning {
   padding: 10px 14px;
-  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
-  border-left: 3px solid var(--warn);
-  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 24%, transparent);
+  border-radius: var(--r-md);
   background: var(--warn-bg);
   color: var(--text-1);
   font-size: var(--fs-sm);
@@ -35,6 +34,7 @@
   margin-block: var(--sp-3);
   border: 1px solid var(--border-1);
   border-radius: var(--r-md);
+  background: var(--surface);
 }
 
 .proxy-table {
@@ -101,21 +101,20 @@
 }
 
 .login-view {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
   place-items: center;
   padding: var(--sp-6);
   background:
-    radial-gradient(900px 520px at 12% -8%, var(--accent-soft), transparent 65%),
-    radial-gradient(760px 520px at 102% 108%, color-mix(in srgb, #7c3aed 12%, transparent), transparent 65%),
+    radial-gradient(920px 540px at 50% -12%, var(--accent-soft), transparent 68%),
     var(--bg);
 }
 
 .login-card {
   width: min(400px, 100%);
   padding: var(--sp-8);
-  border: 1px solid var(--border-1);
-  border-radius: 20px;
+  border: 1px solid transparent;
+  border-radius: var(--r-xl);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
 }
@@ -146,7 +145,7 @@
 .login-intro {
   margin-bottom: var(--sp-5);
   font-size: var(--fs-sm);
-  line-height: 1.55;
+  line-height: 1.6;
   color: var(--text-2);
 }
 
@@ -155,9 +154,9 @@
 }
 
 .login-card .btn-block {
-  height: 42px;
+  height: 44px;
   margin-top: var(--sp-5);
-  border-radius: 10px;
+  border-radius: 14px;
 }
 
 .page {
@@ -190,30 +189,29 @@
   gap: var(--sp-1);
   align-content: start;
   padding: 18px 20px;
-  border: 1px solid var(--border-1);
+  border: 1px solid transparent;
   border-radius: var(--r-lg);
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-card);
   transition:
-    border-color 0.15s ease,
-    box-shadow 0.15s ease;
+    box-shadow 0.2s var(--ease),
+    background-color 0.2s var(--ease);
 }
 
 .metric:hover {
-  border-color: var(--border-2);
   box-shadow: var(--shadow-md);
 }
 
 .metric-label {
   font-size: var(--fs-sm);
   font-weight: 500;
-  color: var(--text-2);
+  color: var(--text-3);
 }
 
 .metric-value {
   margin-top: var(--sp-1);
   font-size: var(--fs-3xl);
-  font-weight: 650;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.035em;
   line-height: 1.15;
@@ -229,7 +227,7 @@
   gap: var(--sp-2);
   align-content: start;
   padding: var(--sp-4);
-  border: 1px solid var(--border-1);
+  border: 1px solid transparent;
   border-radius: var(--r-md);
   background: var(--surface-2);
 }
@@ -254,7 +252,7 @@
   align-content: start;
   min-height: 136px;
   padding: var(--sp-4) var(--sp-5);
-  border: 1px solid var(--border-1);
+  border: 1px solid transparent;
   border-radius: var(--r-md);
   background: var(--surface-2);
 }
@@ -272,6 +270,7 @@
 .step-state {
   display: inline-flex;
   align-self: flex-start;
+  justify-self: start;
   margin-top: auto;
   padding: 2px 9px;
   border-radius: 999px;
@@ -292,9 +291,9 @@
 .trend-bar {
   flex: 1;
   min-width: 2px;
-  border-radius: 3px 3px 0 0;
+  border-radius: 4px 4px 0 0;
   background: color-mix(in srgb, var(--accent) 62%, var(--surface));
-  transition: background-color 0.12s ease;
+  transition: background-color 0.16s var(--ease);
 }
 
 .trend-bar:hover {
@@ -348,7 +347,7 @@
   display: grid;
   gap: var(--sp-2);
   padding: var(--sp-4);
-  border: 1px solid var(--border-1);
+  border: 1px solid transparent;
   border-radius: var(--r-md);
   background: var(--surface-2);
 }
@@ -361,7 +360,7 @@
 
 .quota-value {
   font-size: var(--fs-2xl);
-  font-weight: 650;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.03em;
 }
@@ -382,21 +381,33 @@
 .quota-status {
   margin: var(--sp-4) 0;
   padding: var(--sp-3) var(--sp-4);
-  border: 1px solid var(--border-1);
+  border: 1px solid transparent;
   border-radius: var(--r-md);
   background: var(--surface-2);
   font-size: var(--fs-sm);
   color: var(--text-2);
 }
 
+.logs-wrap {
+  position: relative;
+}
+
 .logs {
   height: 62vh;
   overflow: auto;
-  border: 1px solid var(--border-1);
+  border: 1px solid transparent;
   border-radius: var(--r-md);
   background: var(--surface-2);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
+}
+
+.log-latest {
+  position: absolute;
+  right: var(--sp-3);
+  bottom: var(--sp-3);
+  z-index: 1;
+  box-shadow: var(--shadow-md);
 }
 
 .logs .empty {
@@ -446,7 +457,7 @@
 .key-env {
   margin: var(--sp-3) 0;
   padding: var(--sp-4);
-  border: 1px solid var(--border-1);
+  border: 1px solid transparent;
   border-radius: var(--r-md);
   background: var(--surface-2);
   font-size: var(--fs-xs);

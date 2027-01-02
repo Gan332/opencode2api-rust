@@ -75,6 +75,7 @@ const DICTIONARY = {
       "usage.hour": "Last 60 minutes",
 
       "topbar.refresh": "Refresh",
+      "topbar.refreshing": "Refreshing…",
       "topbar.logout": "Sign out",
       "theme.toggle": "Toggle theme",
       "theme.auto": "System",
@@ -379,6 +380,8 @@ const DICTIONARY = {
         "Write outbound request dumps (masked, for tracing retries and conversions only)",
       "config.reload": "Reload from disk",
       "config.save": "Validate, save, and apply",
+      "config.jsonError": "Invalid JSON: {0}",
+      "config.jsonObject": "Must be a JSON object",
 
       "logs.level.all": "All levels",
       "logs.component": "Module",
@@ -387,6 +390,7 @@ const DICTIONARY = {
       "logs.resume": "Resume",
       "logs.gap": "Older logs were dropped from memory",
       "logs.waiting": "Waiting for log events…",
+      "logs.latest": "Jump to latest",
 
       "quotas.title": "OpenCode Go plan quota",
       "quotas.caption":
@@ -466,6 +470,10 @@ const DICTIONARY = {
       "modal.close": "Close",
 
       "common.copy": "Copy",
+      "common.unsaved": "Unsaved changes",
+      "discard.title": "Discard unsaved changes?",
+      "discard.message": "This page has unsaved changes. Continuing will discard them.",
+      "discard.confirm": "Discard changes",
       "common.save": "Save",
       "common.cancel": "Cancel",
       "common.confirm": "Confirm",
@@ -761,6 +769,7 @@ const DICTIONARY = {
       "usage.hour": "60 phút gần nhất",
 
       "topbar.refresh": "Làm mới",
+      "topbar.refreshing": "Đang làm mới…",
       "topbar.logout": "Đăng xuất",
       "theme.toggle": "Đổi chủ đề",
       "theme.auto": "Theo hệ thống",
@@ -1015,6 +1024,8 @@ const DICTIONARY = {
         "Ghi dump request đi ra (đã che, chỉ dùng để truy vết retry và chuyển đổi)",
       "config.reload": "Nạp lại từ đĩa",
       "config.save": "Kiểm tra, lưu và áp dụng",
+      "config.jsonError": "JSON không hợp lệ: {0}",
+      "config.jsonObject": "Phải là một đối tượng JSON",
 
       "logs.level.all": "Tất cả mức",
       "logs.component": "Module",
@@ -1023,6 +1034,7 @@ const DICTIONARY = {
       "logs.resume": "Tiếp tục",
       "logs.gap": "Log cũ hơn đã bị xóa khỏi bộ nhớ",
       "logs.waiting": "Đang chờ sự kiện log…",
+      "logs.latest": "Về mục mới nhất",
 
       "quotas.title": "Hạn mức gói OpenCode Go",
       "quotas.caption":
@@ -1102,6 +1114,10 @@ const DICTIONARY = {
       "modal.close": "Đóng",
 
       "common.copy": "Sao chép",
+      "common.unsaved": "Có thay đổi chưa lưu",
+      "discard.title": "Bỏ thay đổi chưa lưu?",
+      "discard.message": "Trang này có thay đổi chưa lưu. Nếu tiếp tục, các thay đổi này sẽ bị mất.",
+      "discard.confirm": "Bỏ thay đổi",
       "common.save": "Lưu",
       "common.cancel": "Huỷ",
       "common.confirm": "Xác nhận",
@@ -1349,6 +1365,7 @@ const DICTIONARY = {
       "usage.hour": "Ultimi 60 minuti",
 
       "topbar.refresh": "Aggiorna",
+      "topbar.refreshing": "Aggiornamento…",
       "topbar.logout": "Esci",
       "theme.toggle": "Cambia tema",
       "theme.auto": "Sistema",
@@ -1615,6 +1632,8 @@ const DICTIONARY = {
         "Scrivi i dump delle richieste in uscita (mascherati, solo per tracciare retry e conversioni)",
       "config.reload": "Ricarica dal disco",
       "config.save": "Valida, salva e applica",
+      "config.jsonError": "JSON non valido: {0}",
+      "config.jsonObject": "Deve essere un oggetto JSON",
 
       "logs.level.all": "Tutti i livelli",
       "logs.component": "Modulo",
@@ -1623,6 +1642,7 @@ const DICTIONARY = {
       "logs.resume": "Riprendi",
       "logs.gap": "I log più vecchi sono stati rimossi dalla memoria",
       "logs.waiting": "In attesa di eventi di log…",
+      "logs.latest": "Vai ai più recenti",
 
       "quotas.title": "Quota del piano OpenCode Go",
       "quotas.caption":
@@ -1702,6 +1722,10 @@ const DICTIONARY = {
       "modal.close": "Chiudi",
 
       "common.copy": "Copia",
+      "common.unsaved": "Modifiche non salvate",
+      "discard.title": "Ignorare le modifiche non salvate?",
+      "discard.message": "Questa pagina contiene modifiche non salvate. Continuando andranno perse.",
+      "discard.confirm": "Ignora modifiche",
       "common.save": "Salva",
       "common.cancel": "Annulla",
       "common.confirm": "Conferma",

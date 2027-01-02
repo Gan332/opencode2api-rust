@@ -3,13 +3,25 @@
 import { $, el, timeOnly, toast } from "./ui.js";
 import { t } from "./i18n.js";
 
+const FOLLOW_THRESHOLD = 48;
 let events = [];
 let source = null;
 let paused = false;
 let visible = false;
 let renderPending = false;
 
-function render() {
+function isNearBottom(host) {
+  return host.scrollHeight - host.scrollTop - host.clientHeight < FOLLOW_THRESHOLD;
+}
+
+function syncLatestButton() {
+  const host = $("#log-list");
+  const button = $("#log-latest");
+  if (!host || !button) return;
+  button.classList.toggle("hidden", isNearBottom(host));
+}
+
+function render({ forceFollow = false } = {}) {
   const level = $("#log-level").value;
   const component = $("#log-component").value.toLowerCase();
   const query = $("#log-search").value.toLowerCase();
@@ -22,6 +34,8 @@ function render() {
     )
     .slice(-500);
   const host = $("#log-list");
+  const follow = forceFollow || isNearBottom(host);
+  const previousScroll = host.scrollTop;
   host.replaceChildren();
   rows.forEach((item) => {
     const levelClass =
@@ -37,7 +51,8 @@ function render() {
     );
   });
   if (!rows.length) host.append(el("div", { class: "empty", text: t("等待日志事件…", "logs.waiting") }));
-  host.scrollTop = host.scrollHeight;
+  host.scrollTop = follow ? host.scrollHeight : previousScroll;
+  syncLatestButton();
 }
 
 export function connect() {
@@ -69,13 +84,16 @@ export function disconnect() {
 // the buffer keeps filling.
 export function setVisible(value) {
   visible = value;
-  if (visible) render();
+  if (visible) render({ forceFollow: true });
 }
 
 export function bind() {
+  const rerender = () => render({ forceFollow: true });
   ["#log-level", "#log-component", "#log-search"].forEach((selector) =>
-    $(selector).addEventListener("input", render),
+    $(selector).addEventListener("input", rerender),
   );
+  $("#log-list").addEventListener("scroll", syncLatestButton, { passive: true });
+  $("#log-latest").addEventListener("click", () => render({ forceFollow: true }));
   $("#log-pause").addEventListener("click", () => {
     paused = !paused;
     syncPauseButton();

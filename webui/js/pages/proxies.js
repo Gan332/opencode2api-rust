@@ -16,6 +16,7 @@ let visibleNodes = new Map();
 let run = null;
 let locked = false;
 let generation = 0;
+let editHandler = null;
 
 function stateLabel(state) {
   const labels = {
@@ -239,6 +240,7 @@ async function removeRows(targets) {
   drafts = drafts.filter((row) => !deleting.has(row));
   $("#proxies-new").value = drafts.map((row) => row.input.value).join("\n");
   rebuild();
+  editHandler?.();
 }
 
 function setResult(row, state, result) {
@@ -311,7 +313,8 @@ async function checkRows(targets) {
   }
 }
 
-export function initProxies() {
+export function initProxies({ onEdit } = {}) {
+  editHandler = onEdit || null;
   $("#proxies-new").addEventListener("input", () => {
     if (locked || run) return;
     syncDrafts();

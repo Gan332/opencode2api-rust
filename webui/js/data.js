@@ -3,12 +3,20 @@ import { api } from "./api.js";
 import * as store from "./store.js";
 import { toast } from "./ui.js";
 
-export async function refreshMonitor() {
-  try {
-    store.set("monitor", await api("/api/monitor"));
-  } catch {
-    // The 3s poll stays silent; transient failures surface in the log stream.
-  }
+let monitorRequest = null;
+
+export function refreshMonitor() {
+  if (monitorRequest) return monitorRequest;
+  monitorRequest = (async () => {
+    try {
+      store.set("monitor", await api("/api/monitor"));
+    } catch {
+      // The 3s poll stays silent; transient failures surface in the log stream.
+    } finally {
+      monitorRequest = null;
+    }
+  })();
+  return monitorRequest;
 }
 
 export async function loadConfig() {

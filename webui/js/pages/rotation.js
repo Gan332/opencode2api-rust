@@ -1,7 +1,7 @@
 // Page: 模型轮转 — sota/sweet alias groups, ordering, manual switch and attempts.
 import { api, hasSession } from "../api.js";
 import { t, onChange } from "../i18n.js";
-import { $, el, emptyRow, localTime, toast } from "../ui.js";
+import { $, confirmDiscard, el, emptyRow, localTime, toast } from "../ui.js";
 
 const reasons = () => ({
   success: t("成功", "rotation.reason.success"),
@@ -17,7 +17,9 @@ const reasons = () => ({
 });
 
 let data = null;
+let savedSnapshot = null;
 let dirty = false;
+let saving = false;
 
 // The persisted rotation state serializes nil maps and slices as JSON null;
 // normalize them before anything renders against them.
@@ -32,12 +34,33 @@ function normalize(value) {
   return value;
 }
 
+function setDirty(value) {
+  dirty = value;
+  $("#rotation-dirty")?.classList.toggle("hidden", !dirty);
+}
+
+function discardChanges() {
+  if (savedSnapshot == null) return;
+  data = normalize(JSON.parse(savedSnapshot));
+  setDirty(false);
+  render();
+}
+
+async function confirmDiscardChanges() {
+  if (!dirty) return true;
+  const accepted = await confirmDiscard();
+  if (!accepted) return false;
+  discardChanges();
+  return true;
+}
+
 async function load() {
   try {
     const value = await api("/api/rotation");
     if (!hasSession()) return;
     data = normalize(value);
-    dirty = false;
+    savedSnapshot = JSON.stringify(data);
+    setDirty(false);
     render();
   } catch (error) {
     toast(error.message, true);
@@ -54,7 +77,7 @@ function renderGroup(group) {
   });
   aliasInput.addEventListener("input", () => {
     group.alias = aliasInput.value;
-    dirty = true;
+    setDirty(true);
   });
   const table = el("table", { class: "table" }, [
     el("thead", {}, [
@@ -107,8 +130,7 @@ function renderGroup(group) {
           group.order[index + delta],
           group.order[index],
         ];
-        data.first_output_seconds = Number($("#rotation-timeout").value);
-        dirty = true;
+        setDirty(true);
         render();
       });
       actions.append(button);
@@ -129,9 +151,11 @@ function renderGroup(group) {
             body: JSON.stringify({ group: group.id, model }),
           }),
         );
+        savedSnapshot = JSON.stringify(result);
         // Keep unsaved alias/order edits while refreshing operational state.
         for (const item of data.groups) {
           const live = result.groups.find((entry) => entry.id === item.id);
+          if (!live) continue;
           Object.assign(item, { current: live.current, paused: live.paused, switches: live.switches });
         }
         data.persistence_error = result.persistence_error;
@@ -186,7 +210,7 @@ function render() {
   $("#rotation-status").textContent =
     data.persistence_error ||
     t("状态已更新 · 两组独立轮转，所有调用方共享当前位置。", "rotation.status");
-  $("#rotation-timeout").value = data.first_output_seconds;
+  if (!dirty) $("#rotation-timeout").value = data.first_output_seconds ?? "";
   const host = $("#rotation-groups");
   host.replaceChildren();
   for (const group of data.groups) host.append(renderGroup(group));
@@ -210,19 +234,22 @@ function render() {
 
 async function save(event) {
   event.preventDefault();
-  if (!data) return;
+  if (!data || saving) return;
   const button = $("#rotation-save");
+  saving = true;
   button.disabled = true;
   try {
     const body = { first_output_seconds: Number($("#rotation-timeout").value) };
     for (const group of data.groups) body[group.id] = { alias: group.alias.trim(), order: group.order };
     data = normalize(await api("/api/rotation", { method: "PUT", body: JSON.stringify(body) }));
-    dirty = false;
+    savedSnapshot = JSON.stringify(data);
+    setDirty(false);
     render();
     toast(t("模型轮转配置已保存并生效", "toast.rotation.saved"));
   } catch (error) {
     toast(error.message, true);
   } finally {
+    saving = false;
     button.disabled = false;
   }
 }
@@ -232,23 +259,33 @@ export default {
   title: "模型轮转",
   sub: "共享当前模型、故障切换与尝试记录。",
   init() {
-    $("#rotation-refresh").addEventListener("click", () => {
-      if (dirty) {
-        toast(t("有未保存的修改，请先保存后刷新", "toast.rotation.dirty"), true);
-        return;
-      }
-      load();
+    $("#rotation-refresh").addEventListener("click", async () => {
+      if (!(await confirmDiscardChanges())) return;
+      await load();
     });
-    $("#rotation-timeout").addEventListener("input", () => {
-      dirty = true;
-    });
+    $("#rotation-timeout").addEventListener("input", () => setDirty(true));
     $("#rotation-form").addEventListener("submit", save);
     onChange(() => {
-      if (data) {
-        data.first_output_seconds = Number($("#rotation-timeout").value);
-        render();
-      }
+      if (data) render();
     });
   },
   show: load,
+  refresh: load,
+  isDirty() {
+    return dirty;
+  },
+  beforeLeave() {
+    return confirmDiscardChanges();
+  },
+  prepareRefresh() {
+    return confirmDiscardChanges();
+  },
+  reset() {
+    data = null;
+    savedSnapshot = null;
+    setDirty(false);
+    $("#rotation-groups")?.replaceChildren();
+    $("#rotation-attempts")?.replaceChildren();
+    $("#rotation-status")?.replaceChildren();
+  },
 };

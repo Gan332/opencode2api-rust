@@ -1,44 +1,51 @@
-/* Design tokens: neutral surfaces, accessible accent, status colors, type and spacing. */
+/* Miuix-inspired design tokens, based on the official compose-miuix-ui/miuix
+   color, surface and shape specifications. Implemented locally as plain CSS. */
 :root {
   color-scheme: light;
 
-  --bg: #f4f6fa;
-  --bg-subtle: #eef1f6;
-  --bg-translucent: rgba(244, 246, 250, 0.86);
+  --bg: #f7f7f7;
+  --bg-subtle: #f0f0f0;
+  --bg-translucent: rgba(247, 247, 247, 0.78);
+  --sidebar-bg: #f7f7f7;
+  --topbar-bg: rgba(247, 247, 247, 0.78);
   --surface: #ffffff;
-  --surface-2: #f8fafc;
-  --surface-3: #f1f5f9;
-  --text-1: #0f172a;
-  --text-2: #475569;
-  --text-3: #7c899e;
-  --border-1: #e2e8f0;
-  --border-2: #cbd5e1;
+  --surface-2: #f7f7f7;
+  --surface-3: #f0f0f0;
+  --surface-4: #e8e8e8;
+  --nav-active-bg: #e8e8e8;
+  --text-1: #000000;
+  --text-2: #4b5162;
+  --text-3: #70768a;
+  --border-1: #e0e0e0;
+  --border-2: #d9d9d9;
 
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-text: #1d4ed8;
-  --accent-soft: #eff6ff;
-  --accent-soft-hover: #dbeafe;
-  --accent-border: #bfdbfe;
+  --accent: #3482ff;
+  --accent-hover: #277af7;
+  --accent-text: #1f66d1;
+  --accent-soft: #eaf2ff;
+  --accent-soft-hover: #dce9ff;
+  --accent-border: #b8d3ff;
   --on-accent: #ffffff;
-  --brand-gradient: linear-gradient(135deg, #2563eb 0%, #7c3aed 100%);
-  --focus-ring: rgba(37, 99, 235, 0.22);
+  --brand-gradient: linear-gradient(135deg, #3482ff 0%, #5d9bff 100%);
+  --accent-glow: 0 4px 14px rgba(52, 130, 255, 0.25);
+  --focus-ring: rgba(52, 130, 255, 0.28);
 
-  --inverse-bg: #0f172a;
+  --inverse-bg: #1f1f1f;
   --inverse-text: #ffffff;
-  --inverse-hover: #1e293b;
-  --overlay: rgba(15, 23, 42, 0.42);
+  --inverse-hover: #333333;
+  --overlay: rgba(0, 0, 0, 0.32);
 
-  --ok: #15803d;
-  --ok-bg: #dcfce7;
-  --warn: #b45309;
-  --warn-bg: #fef3c7;
-  --bad: #dc2626;
-  --bad-bg: #fee2e2;
+  --ok: #137a55;
+  --ok-bg: rgba(52, 211, 153, 0.14);
+  --warn: #996100;
+  --warn-bg: rgba(251, 191, 36, 0.16);
+  --bad: #c73528;
+  --bad-bg: #fbecea;
 
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.07);
-  --shadow-lg: 0 24px 60px rgba(15, 23, 42, 0.14);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.07);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.14);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 4px 14px rgba(0, 0, 0, 0.035);
 
   --font-sans:
     system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans",
@@ -47,13 +54,13 @@
     ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
   --fs-xs: 11.5px;
-  --fs-sm: 12.5px;
-  --fs-base: 13.5px;
-  --fs-lg: 15px;
+  --fs-sm: 13px;
+  --fs-base: 14px;
+  --fs-lg: 16px;
   --fs-2xl: 24px;
-  --fs-3xl: 28px;
+  --fs-3xl: 30px;
 
-  --lh-base: 1.6;
+  --lh-base: 1.55;
 
   --sp-1: 4px;
   --sp-2: 8px;
@@ -65,12 +72,17 @@
   --sp-10: 40px;
   --sp-12: 48px;
 
-  --r-sm: 6px;
-  --r-md: 9px;
-  --r-lg: 14px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 20px;
+  --r-pill: 999px;
 
-  --sidebar-w: 244px;
-  --content-max: 1320px;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --sidebar-w: 252px;
+  --content-max: 1360px;
 }
 
 /* The theme module (webui/js/theme.js) resolves the stored choice and the
@@ -78,39 +90,46 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #0b0f17;
-  --bg-subtle: #151c28;
-  --bg-translucent: rgba(11, 15, 23, 0.84);
-  --surface: #111722;
-  --surface-2: #0e141f;
-  --surface-3: #182131;
-  --text-1: #f1f5f9;
-  --text-2: #a3aec0;
-  --text-3: #6f7c91;
-  --border-1: #1e293b;
-  --border-2: #334155;
+  --bg: #000000;
+  --bg-subtle: #1b1b1b;
+  --bg-translucent: rgba(0, 0, 0, 0.72);
+  --sidebar-bg: #000000;
+  --topbar-bg: rgba(0, 0, 0, 0.72);
+  --surface: #242424;
+  --surface-2: #1c1c1c;
+  --surface-3: #292929;
+  --surface-4: #2d2d2d;
+  --nav-active-bg: #2d2d2d;
+  --text-1: #f2f2f2;
+  --text-2: rgba(255, 255, 255, 0.78);
+  --text-3: rgba(255, 255, 255, 0.55);
+  --border-1: #393939;
+  --border-2: #404040;
 
-  --accent: #2563eb;
-  --accent-hover: #3b82f6;
-  --accent-text: #8ab4ff;
-  --accent-soft: rgba(59, 130, 246, 0.14);
-  --accent-soft-hover: rgba(59, 130, 246, 0.22);
-  --accent-border: rgba(96, 165, 250, 0.34);
+  --accent: #277af7;
+  --accent-hover: #3d8bff;
+  --accent-text: #82b4ff;
+  --accent-soft: rgba(39, 122, 247, 0.16);
+  --accent-soft-hover: rgba(39, 122, 247, 0.24);
+  --accent-border: rgba(74, 143, 255, 0.42);
   --on-accent: #ffffff;
+  --accent-glow: 0 4px 16px rgba(39, 122, 247, 0.32);
+  --focus-ring: rgba(74, 143, 255, 0.38);
 
-  --inverse-bg: #f1f5f9;
-  --inverse-text: #0f172a;
-  --inverse-hover: #cbd5e1;
-  --overlay: rgba(0, 0, 0, 0.64);
+  --inverse-bg: #f2f2f2;
+  --inverse-text: #000000;
+  --inverse-hover: #d9d9d9;
+  --overlay: rgba(0, 0, 0, 0.66);
 
-  --ok: #4ade80;
-  --ok-bg: rgba(74, 222, 128, 0.12);
+  --ok: #52d6a3;
+  --ok-bg: rgba(52, 211, 153, 0.13);
   --warn: #fbbf24;
-  --warn-bg: rgba(251, 191, 36, 0.12);
-  --bad: #f87171;
-  --bad-bg: rgba(248, 113, 113, 0.12);
+  --warn-bg: rgba(251, 191, 36, 0.13);
+  --bad: #ff6961;
+  --bad-bg: #2e0603;
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.32);
-  --shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.5);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 8px 28px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.6);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }

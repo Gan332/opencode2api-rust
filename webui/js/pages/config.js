@@ -2,17 +2,118 @@
 import { api, hasSession } from "../api.js";
 import * as store from "../store.js";
 import { t, onChange } from "../i18n.js";
-import { $, $$, bindTabs, el, openDialog, toast } from "../ui.js";
+import { $, $$, bindTabs, confirmDiscard, el, openDialog, toast } from "../ui.js";
 import { fillProxies, initProxies, lockProxies, proxyInputs, resetProxies, stopChecks } from "./proxies.js";
 
 // A long key list is rendered collapsed: the first CHIP_RENDER_LIMIT chips
 // plus a toggle. A single flex-wrap row with thousands of chips is what froze
 // the config page on large pools.
 const CHIP_RENDER_LIMIT = 100;
+const JSON_FIELDS = ["c-protocols", "c-model-aliases", "c-reasoning-by-model"];
 const expandedChips = new Set();
 const removedChips = new Map();
+const jsonErrors = new Map();
 let mutation = null;
 let revealOperation = null;
+let tabs = null;
+let dirty = false;
+
+function setDirty(value) {
+  dirty = value;
+  $("#config-dirty")?.classList.toggle("hidden", !dirty);
+}
+
+function markDirty() {
+  if (!dirty) setDirty(true);
+}
+
+function renderJsonError(field) {
+  const entry = jsonErrors.get(field.id);
+  const error = $(`#${field.id}-error`);
+  if (!entry) {
+    field.removeAttribute("aria-invalid");
+    error.textContent = "";
+    error.classList.add("hidden");
+    return;
+  }
+  const message =
+    entry.kind === "object"
+      ? t("必须是 JSON 对象", "config.jsonObject")
+      : t(`JSON 格式无效：${entry.detail}`, "config.jsonError", entry.detail);
+  field.setAttribute("aria-invalid", "true");
+  error.textContent = message;
+  error.classList.remove("hidden");
+}
+
+function setJsonError(field, kind, detail = "") {
+  jsonErrors.set(field.id, { kind, detail });
+  renderJsonError(field);
+}
+
+function clearJsonError(field) {
+  jsonErrors.delete(field.id);
+  renderJsonError(field);
+}
+
+function clearJsonErrors() {
+  jsonErrors.clear();
+  for (const id of JSON_FIELDS) renderJsonError($(`#${id}`));
+}
+
+function parseJsonFields() {
+  const parsed = {};
+  let firstInvalid = null;
+  for (const id of JSON_FIELDS) {
+    const field = $(`#${id}`);
+    const raw = field.value.trim();
+    if (!raw) {
+      clearJsonError(field);
+      parsed[id] = {};
+      continue;
+    }
+    let value;
+    try {
+      value = JSON.parse(raw);
+    } catch (error) {
+      setJsonError(field, "syntax", error.message);
+      firstInvalid ??= field;
+      continue;
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      setJsonError(field, "object");
+      firstInvalid ??= field;
+      continue;
+    }
+    clearJsonError(field);
+    parsed[id] = value;
+  }
+  return { parsed, firstInvalid };
+}
+
+function focusField(field) {
+  const panel = field.closest("[data-panel]");
+  if (panel && tabs) tabs.activate(panel.dataset.panel, { focus: false });
+  field.focus();
+  field.scrollIntoView({ block: "center" });
+}
+
+function discardChanges() {
+  setDirty(false);
+  clearJsonErrors();
+  removedChips.clear();
+  const value = store.get("config");
+  fillProxies(value?.proxies || [], true);
+  ["server_keys", "zen_keys", "go_keys"].forEach((name) => ($(`#${name}-new`).value = ""));
+  if (value) fillConfig(value);
+}
+
+async function confirmDiscardChanges() {
+  if (!dirty) return true;
+  const accepted = await confirmDiscard();
+  if (!accepted) return false;
+  discardChanges();
+  return true;
+}
 
 function renderChips(name) {
   const host = $(`#${name}-chips`);
@@ -26,6 +127,7 @@ function renderChips(name) {
     remove.addEventListener("click", () => {
       if (!removedChips.has(name)) removedChips.set(name, new Set());
       removedChips.get(name).add(item.id);
+      markDirty();
       renderChips(name);
     });
     chip.append(el("span", { text: item.display }), remove);
@@ -86,6 +188,7 @@ const numberValue = (selector) => Number($(selector).value);
 
 function fillConfig(value) {
   if (!value) return;
+  clearJsonErrors();
   $("#c-listen").value = value.listen;
   $("#c-prefer").value = value.prefer;
   $("#c-web-listen").value = value.webui.listen;
@@ -153,6 +256,12 @@ async function save(event) {
   event.preventDefault();
   const current = store.get("config");
   if (!current || mutation || !hasSession()) return;
+  const { parsed, firstInvalid } = parseJsonFields();
+  if (firstInvalid) {
+    focusField(firstInvalid);
+    toast($(`#${firstInvalid.id}-error`).textContent, true);
+    return;
+  }
   const operation = { controller: new AbortController() };
   mutation = operation;
   lockConfig(true);
@@ -186,15 +295,15 @@ async function save(event) {
       models: {
         ...current.models,
         refresh_seconds: numberValue("#c-refresh"),
-        protocols: JSON.parse($("#c-protocols").value || "{}"),
-        aliases: JSON.parse($("#c-model-aliases").value || "{}"),
+        protocols: parsed["c-protocols"],
+        aliases: parsed["c-model-aliases"],
         strip_free_suffix: $("#c-strip-free-suffix").checked,
         free_only: $("#c-free-only").checked,
         active_probes: $("#c-active-probes").checked,
       },
       reasoning: {
         effort: $("#c-reasoning-effort").value,
-        effort_by_model: JSON.parse($("#c-reasoning-by-model").value || "{}"),
+        effort_by_model: parsed["c-reasoning-by-model"],
       },
       performance: {
         ...current.performance,
@@ -224,6 +333,7 @@ async function save(event) {
       method: "PUT", body: JSON.stringify(update), signal: operation.controller.signal,
     });
     if (!currentMutation(operation)) return;
+    setDirty(false);
     fillProxies(result.config.proxies || [], true);
     removedChips.clear();
     store.set("config", result.config);
@@ -253,6 +363,7 @@ async function save(event) {
 
 async function reload() {
   if (mutation || !hasSession()) return;
+  if (!(await confirmDiscardChanges())) return;
   const operation = { controller: new AbortController() };
   mutation = operation;
   lockConfig(true);
@@ -263,9 +374,11 @@ async function reload() {
     if (!currentMutation(operation)) return;
     const value = await api("/api/config", { signal: operation.controller.signal });
     if (!currentMutation(operation)) return;
+    setDirty(false);
     fillProxies(value.proxies || [], true);
     removedChips.clear();
     store.set("config", value);
+    ["server_keys", "zen_keys", "go_keys"].forEach((name) => ($(`#${name}-new`).value = ""));
     await refreshDebug(operation);
     if (!currentMutation(operation)) return;
     toast(
@@ -347,15 +460,38 @@ export default {
     revealOperation = null;
     removedChips.clear();
     expandedChips.clear();
+    setDirty(false);
+    clearJsonErrors();
     ["server_keys", "zen_keys", "go_keys"].forEach((name) => ($(`#${name}-new`).value = ""));
     lockConfig(false);
     resetProxies();
   },
   init() {
-    store.on("config", fillConfig);
-    initProxies();
-    bindTabs($("#page-config"), (id) => { if (id !== "proxies") stopChecks(); });
-    $("#config-form").addEventListener("submit", save);
+    store.on("config", (value) => {
+      if (dirty) {
+        renderRestartNotice(value);
+        return;
+      }
+      fillConfig(value);
+    });
+    initProxies({ onEdit: markDirty });
+    tabs = bindTabs($("#page-config"), (id) => { if (id !== "proxies") stopChecks(); });
+    const form = $("#config-form");
+    const onEdit = (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (
+        target.id === "proxies-search" ||
+        target.id === "proxies-select-page" ||
+        target.closest(".proxy-pager") ||
+        (target.matches('input[type="checkbox"]') && target.closest("#proxies-table"))
+      ) return;
+      if (JSON_FIELDS.includes(target.id)) clearJsonError(target);
+      markDirty();
+    };
+    form.addEventListener("input", onEdit);
+    form.addEventListener("change", onEdit);
+    form.addEventListener("submit", save);
     $("#reload-config").addEventListener("click", reload);
     $("#reveal").addEventListener("click", reveal);
     onChange(() => {
@@ -368,6 +504,16 @@ export default {
           ? t(`展开全部（共 ${node.dataset.count} 个）`, "config.chips.expand", node.dataset.count)
           : t("收起", "config.chips.collapse");
       });
+      for (const id of JSON_FIELDS) renderJsonError($(`#${id}`));
     });
+  },
+  isDirty() {
+    return dirty;
+  },
+  beforeLeave() {
+    return confirmDiscardChanges();
+  },
+  prepareRefresh() {
+    return confirmDiscardChanges();
   },
 };

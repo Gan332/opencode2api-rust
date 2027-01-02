@@ -106,3 +106,49 @@ jobs:
           name: opencode2api-Windows
           path: target/release/opencode2api.exe
           if-no-files-found: error
+
+  prerelease:
+    name: Publish prerelease
+    needs: [format, clippy, test, build, build-windows]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      PRERELEASE_TAG: v0.0.1-pre
+    steps:
+      - name: Download Linux binary
+        uses: actions/download-artifact@v4
+        with:
+          name: opencode2api-Linux
+          path: dist/linux
+      - name: Download Windows binary
+        uses: actions/download-artifact@v4
+        with:
+          name: opencode2api-Windows
+          path: dist/windows
+      - name: Prepare prerelease assets
+        shell: bash
+        run: |
+          mkdir -p publish
+          cp dist/linux/opencode2api "publish/opencode2api-${PRERELEASE_TAG}-linux-x86_64"
+          cp dist/windows/opencode2api.exe "publish/opencode2api-${PRERELEASE_TAG}-windows-x86_64.exe"
+          chmod +x "publish/opencode2api-${PRERELEASE_TAG}-linux-x86_64"
+          (cd publish && sha256sum "opencode2api-${PRERELEASE_TAG}-linux-x86_64" "opencode2api-${PRERELEASE_TAG}-windows-x86_64.exe" > SHA256SUMS)
+      - name: Publish prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.PRERELEASE_TAG }}
+          name: OpenCode2API ${{ env.PRERELEASE_TAG }}
+          body: |
+            Automated prerelease build of `${{ github.sha }}` from `${{ github.ref_name }}`.
+
+            [Workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+          prerelease: true
+          overwrite_files: true
+          files: |
+            publish/opencode2api-${{ env.PRERELEASE_TAG }}-linux-x86_64
+            publish/opencode2api-${{ env.PRERELEASE_TAG }}-windows-x86_64.exe
+            publish/SHA256SUMS
+          fail_on_unmatched_files: true

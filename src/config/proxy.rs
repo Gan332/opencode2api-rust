@@ -15,6 +15,27 @@ pub fn direct_network(raw: &str) -> &'static str {
     }
 }
 
+pub fn valid_proxy_entry(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !direct_network(trimmed).is_empty() {
+        return true;
+    }
+    let (clean, _) = parse_proxy_entry(trimmed);
+    let Some(url) = Url::parse(&clean).ok() else {
+        return false;
+    };
+    if url.host_str().map(str::is_empty).unwrap_or(true) {
+        return false;
+    }
+    matches!(
+        url.scheme().to_ascii_lowercase().as_str(),
+        "http" | "https" | "socks5" | "socks5h"
+    )
+}
+
 /// Splits an optional rotating-pool marker from a configured proxy string.
 pub fn parse_proxy_entry(raw: &str) -> (String, bool) {
     let mut trimmed = raw.trim().to_string();

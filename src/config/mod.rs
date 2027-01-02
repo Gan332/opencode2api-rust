@@ -14,7 +14,9 @@ pub use json::{migrate_oauth_fields, strip_json_comments};
 pub use password::{hash_password, verify_password};
 pub use persistence::{save_atomic, save_bytes_atomic};
 pub use placeholder::{drop_placeholder_keys, is_placeholder_key};
-pub use proxy::{direct_network, parse_proxy_entry, redact_url, resolve_proxy_files};
+pub use proxy::{
+    direct_network, parse_proxy_entry, redact_url, resolve_proxy_files, valid_proxy_entry,
+};
 pub use rotation::{is_sota, RotationConfig, RotationGroup, SOTA_MODELS};
 pub use secrets::{fingerprint, key_display_id, mask_value, secret_redactor, Redactor};
 pub use server_keys::ServerKeyMetadata;

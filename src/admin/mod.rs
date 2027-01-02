@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tower::ServiceExt;
 
 use crate::gateway::errors::{json_response, text_response};
@@ -63,6 +63,7 @@ pub struct Server {
     oauth_client: oauth::Client,
     debug_attempts: Mutex<HashMap<String, LoginWindow>>,
     last_inference: Mutex<Option<Value>>,
+    proxy_checks: Arc<Semaphore>,
 }
 
 impl Server {
@@ -104,6 +105,7 @@ impl Server {
             oauth_client: oauth::Client::new(None),
             debug_attempts: Mutex::new(HashMap::new()),
             last_inference: Mutex::new(None),
+            proxy_checks: Arc::new(Semaphore::new(8)),
         }
     }
 
@@ -441,13 +443,12 @@ fn config_view(cfg: &Config) -> Value {
             .collect()
     };
     let proxies = cfg
-        .runtime_proxies()
-        .into_iter()
+        .proxies
+        .iter()
         .map(|value| {
-            let redacted = config::redact_url(&value);
             json!({
-                "id": config::fingerprint(&value),
-                "display": config::mask_value(&redacted),
+                "id": config::fingerprint(value),
+                "display": config::redact_url(value),
             })
         })
         .collect::<Vec<_>>();
@@ -728,21 +729,97 @@ async fn reveal_config(
     response
 }
 
-async fn check_proxy(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct ProxyCheckInput {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    value: String,
+}
+
+fn admin_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let mut response = json_response(
+        status,
+        &json!({"error": {"code": code, "message": message}}),
+        "",
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn check_proxy(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
-    let cfg = server.manager.config();
-    let mut results: Vec<Value> = Vec::new();
-    for value in cfg.runtime_proxies() {
-        let checked = server.manager.check_proxy(&value).await;
-        let mut entry = serde_json::to_value(checked).unwrap_or(Value::Null);
-        if let Some(object) = entry.as_object_mut() {
-            object.insert("proxy".into(), Value::String(config::redact_url(&value)));
+    let input: ProxyCheckInput = match serde_json::from_slice(&body) {
+        Ok(input) => input,
+        Err(_) => {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "provide exactly one proxy id or value",
+            )
         }
-        results.push(entry);
+    };
+    let id = input.id.trim().to_string();
+    let mut value = input.value.trim().to_string();
+    if id.is_empty() == value.is_empty() || value.len() > (16 << 10) {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_proxy",
+            "provide exactly one proxy id or value of at most 16 KiB",
+        );
     }
-    json_response(StatusCode::OK, &json!({"results": results}), "")
+    let cfg = server.manager.config();
+    if !id.is_empty() {
+        value = cfg
+            .proxies
+            .iter()
+            .find(|existing| config::fingerprint(existing) == id)
+            .cloned()
+            .unwrap_or_default();
+        if value.is_empty() {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                "unknown_proxy_id",
+                "proxy id is unknown or stale; reload the configuration",
+            );
+        }
+    }
+    if !config::valid_proxy_entry(&value) {
+        return admin_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_proxy",
+            "proxy must be direct (dual stack), direct4 (IPv4), direct6 (IPv6), or an HTTP, HTTPS, SOCKS5 or SOCKS5H URL",
+        );
+    }
+    let Ok(_permit) = server.proxy_checks.clone().try_acquire_owned() else {
+        let mut response = admin_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "proxy_checks_busy",
+            "too many proxy checks; retry shortly",
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    };
+    let checked = server.manager.check_proxy(&value).await;
+    let mut response = json_response(
+        StatusCode::OK,
+        &serde_json::to_value(checked).unwrap_or(Value::Null),
+        "",
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn update_account(

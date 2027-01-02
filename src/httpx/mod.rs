@@ -52,6 +52,73 @@ pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
 pub type BoxStream = Box<dyn AsyncReadWrite>;
 
+#[derive(Debug, Clone)]
+pub struct ProxyDialError {
+    pub timed_out: bool,
+    pub refused: bool,
+    pub name_not_found: bool,
+    pub message: String,
+}
+
+impl std::fmt::Display for ProxyDialError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProxyDialError {}
+
+#[derive(Debug, Clone)]
+pub struct ProxyConnectError {
+    pub status: u16,
+}
+
+impl std::fmt::Display for ProxyConnectError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "proxy refused CONNECT: HTTP {}", self.status)
+    }
+}
+
+impl std::error::Error for ProxyConnectError {}
+
+fn classify_proxy_dial_error(error: anyhow::Error) -> anyhow::Error {
+    let mut timed_out = false;
+    let mut refused = false;
+    let mut name_not_found = false;
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::TimedOut {
+                timed_out = true;
+            }
+            if io.kind() == std::io::ErrorKind::ConnectionRefused {
+                refused = true;
+            }
+            let text = io.to_string().to_ascii_lowercase();
+            if text.contains("failed to lookup address information")
+                || text.contains("name or service not known")
+                || text.contains("nodename nor servname")
+                || text.contains("no such host")
+                || text.contains("temporary failure in name resolution")
+            {
+                name_not_found = true;
+            }
+        }
+    }
+    anyhow::Error::new(ProxyDialError {
+        timed_out,
+        refused,
+        name_not_found,
+        message: format!("{error:#}"),
+    })
+}
+
+fn dial_timeout_error(address: &str) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("dial {address}: timeout"),
+    ))
+}
+
 #[async_trait::async_trait]
 pub trait Dialer: Send + Sync {
     async fn dial(&self, address: &str) -> Result<BoxStream>;
@@ -72,7 +139,7 @@ impl Dialer for DirectDialer {
     async fn dial(&self, address: &str) -> Result<BoxStream> {
         let stream = tokio::time::timeout(self.timeout, TcpStream::connect(address))
             .await
-            .map_err(|_| anyhow!("dial {address}: timeout"))?
+            .map_err(|_| dial_timeout_error(address))?
             .with_context(|| format!("dial {address}"))?;
         let _ = stream.set_nodelay(true);
         Ok(Box::new(stream))
@@ -295,12 +362,18 @@ impl Transport {
         let mut stream: BoxStream = if let Some(proxy) = &self.options.proxy {
             let proxy_addr = proxy_address(proxy);
             let base: BoxStream = match &self.options.dialer {
-                Some(dialer) => dialer.dial(&proxy_addr).await?,
-                None => self
-                    .direct
+                Some(dialer) => dialer
                     .dial(&proxy_addr)
                     .await
-                    .with_context(|| format!("proxy {proxy_addr}"))?,
+                    .map_err(classify_proxy_dial_error)?,
+                None => tokio::time::timeout(
+                    self.options.connect_timeout,
+                    self.direct.dial(&proxy_addr),
+                )
+                .await
+                .map_err(|_| dial_timeout_error(&proxy_addr))
+                .and_then(|result| result.with_context(|| format!("proxy {proxy_addr}")))
+                .map_err(classify_proxy_dial_error)?,
             };
             self.tunnel(proxy, base, &addr).await?
         } else if let Some(dialer) = &self.options.dialer {
@@ -308,7 +381,7 @@ impl Transport {
         } else {
             tokio::time::timeout(self.options.connect_timeout, self.direct.dial(&addr))
                 .await
-                .map_err(|_| anyhow!("dial {addr}: timeout"))??
+                .map_err(|_| dial_timeout_error(&addr))??
         };
         if url.scheme() == "https" {
             stream = self.tls_connect(host, stream).await?;
@@ -357,10 +430,10 @@ impl Transport {
         }
         if scheme.starts_with("socks5") {
             socks5_connect(&mut stream, proxy, target).await?;
+            Ok(stream)
         } else {
-            http_connect(&mut stream, proxy, target).await?;
+            http_connect(stream, proxy, target).await
         }
-        Ok(stream)
     }
 
     async fn exchange(
@@ -729,7 +802,7 @@ fn proxy_address(proxy: &Url) -> String {
     format!("{host}:{port}")
 }
 
-async fn http_connect(stream: &mut BoxStream, proxy: &Url, target: &str) -> Result<()> {
+async fn http_connect(mut stream: BoxStream, proxy: &Url, target: &str) -> Result<BoxStream> {
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if !proxy.username().is_empty() || proxy.password().is_some() {
         use base64::Engine;
@@ -764,9 +837,67 @@ async fn http_connect(stream: &mut BoxStream, proxy: &Url, target: &str) -> Resu
         }
     }
     if !(200..300).contains(&code) {
-        bail!("proxy refused CONNECT: {code}");
+        return Err(anyhow::Error::new(ProxyConnectError { status: code }));
     }
-    Ok(())
+    let prefix = reader.buffer().to_vec();
+    let inner = reader.into_inner();
+    if prefix.is_empty() {
+        Ok(inner)
+    } else {
+        Ok(Box::new(PrefixedStream {
+            prefix,
+            offset: 0,
+            inner,
+        }))
+    }
+}
+
+struct PrefixedStream {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: BoxStream,
+}
+
+impl AsyncRead for PrefixedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.offset < this.prefix.len() {
+            let wanted = buf.remaining().min(this.prefix.len() - this.offset);
+            let end = this.offset + wanted;
+            buf.put_slice(&this.prefix[this.offset..end]);
+            this.offset = end;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 async fn socks5_connect(stream: &mut BoxStream, proxy: &Url, target: &str) -> Result<()> {

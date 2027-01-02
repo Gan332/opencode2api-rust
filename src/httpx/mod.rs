@@ -18,10 +18,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_util::io::StreamReader;
 use url::Url;
 
 pub use bun::{bun_request_head, BUN_COMMON_HEADERS};
@@ -603,10 +604,9 @@ impl Transport {
                 .await;
                 let _ = reusable;
             });
-            let stream = StreamReader::new(ReceiverStream::new(raw_rx));
-            let buffered = BufReader::with_capacity(64 * 1024, stream);
+            let reader = ChunkReader::new(raw_rx);
             tokio::spawn(async move {
-                let result = decode_body(encoding, buffered, &tx).await;
+                let result = decode_body(encoding, reader, &tx).await;
                 if let Err(error) = result {
                     let _ = tx.send(Err(error)).await;
                 }
@@ -654,28 +654,78 @@ impl Transport {
     }
 }
 
-pub struct ReceiverStream {
+pub struct ChunkReader {
     rx: mpsc::Receiver<Result<Bytes>>,
+    chunk: Bytes,
+    offset: usize,
 }
 
-impl ReceiverStream {
+impl ChunkReader {
     fn new(rx: mpsc::Receiver<Result<Bytes>>) -> Self {
-        Self { rx }
+        Self {
+            rx,
+            chunk: Bytes::new(),
+            offset: 0,
+        }
     }
 }
 
-impl Stream for ReceiverStream {
-    type Item = std::io::Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(chunk))),
-            Poll::Ready(Some(Err(error))) => {
-                Poll::Ready(Some(Err(std::io::Error::other(error.to_string()))))
+impl AsyncRead for ChunkReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let take = {
+            let available = match Pin::new(&mut *this).poll_fill_buf(cx) {
+                Poll::Ready(Ok(available)) => available,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            };
+            if available.is_empty() {
+                return Poll::Ready(Ok(()));
             }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+            let take = available.len().min(buf.remaining());
+            buf.put_slice(&available[..take]);
+            take
+        };
+        Pin::new(this).consume(take);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncBufRead for ChunkReader {
+    fn poll_fill_buf(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<&[u8]>> {
+        let this = self.get_mut();
+        loop {
+            if this.offset < this.chunk.len() {
+                return Poll::Ready(Ok(&this.chunk[this.offset..]));
+            }
+            match this.rx.poll_recv(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    this.chunk = chunk;
+                    this.offset = 0;
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(std::io::Error::other(error.to_string())));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(&[])),
+                Poll::Pending => return Poll::Pending,
+            }
         }
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        let remaining = this.chunk.len().saturating_sub(this.offset);
+        this.offset += amt.min(remaining);
     }
 }
 
@@ -785,6 +835,42 @@ async fn read_body(
     true
 }
 
+fn parse_chunk_size(line: &[u8]) -> Option<usize> {
+    let end = line
+        .iter()
+        .position(|&byte| byte == b';')
+        .unwrap_or(line.len());
+    let mut bytes = &line[..end];
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0usize;
+    for &byte in bytes {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        value = value.checked_mul(16)?.checked_add(digit as usize)?;
+    }
+    Some(value)
+}
+
 async fn read_chunked(
     reader: &mut BufReader<BoxStream>,
     tx: &mpsc::Sender<Result<Bytes>>,
@@ -797,15 +883,8 @@ async fn read_chunked(
         if read == 0 {
             bail!("unexpected end of chunked body");
         }
-        let text = String::from_utf8_lossy(&line);
-        let size_text = text
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .trim_end_matches(['\r', '\n']);
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| anyhow!("invalid chunk size {size_text:?}"))?;
+        let size = parse_chunk_size(&line)
+            .ok_or_else(|| anyhow!("invalid chunk size {:?}", String::from_utf8_lossy(&line)))?;
         if size == 0 {
             loop {
                 trailer.clear();
@@ -837,11 +916,11 @@ async fn read_chunked(
 
 async fn decode_body(
     encoding: String,
-    mut reader: BufReader<StreamReader<ReceiverStream, Bytes>>,
+    mut reader: ChunkReader,
     tx: &mpsc::Sender<Result<Bytes>>,
 ) -> Result<()> {
     use async_compression::tokio::bufread as compression;
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = vec![0u8; 32 * 1024];
     macro_rules! pump {
         ($decoder:expr) => {{
             let mut decoder = $decoder;

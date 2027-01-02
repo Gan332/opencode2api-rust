@@ -74,7 +74,7 @@ pub fn rotation_stream(
             }
             event.model.clear();
             let effective = matches!(
-                event.kind.as_str(),
+                event.kind,
                 "text" | "reasoning" | "reasoning_signature" | "tool_start" | "tool_delta" | "done"
             );
             if !outcome.committed {
@@ -142,7 +142,7 @@ pub fn rotation_stream(
 
     if outcome.committed {
         let _ = encoder.emit(&BridgeStreamEvent {
-            kind: "error".into(),
+            kind: "error",
             error: "当前上游模型的输出中断；本次响应已结束，请重新发起请求。".into(),
             error_type: "upstream_error".into(),
             ..Default::default()

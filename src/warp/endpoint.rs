@@ -176,8 +176,19 @@ pub fn remember_endpoint(endpoint: &str) {
     }
     let block = endpoint_block(endpoint);
     let mut memory = MEMORY.lock();
-    memory.last_good = block.clone();
-    memory.dead.remove(&block);
+    let removed_dead = memory.dead.remove(&block).is_some();
+    memory.last_good = block;
+    if memory
+        .good
+        .first()
+        .map(|known| known == endpoint)
+        .unwrap_or(false)
+    {
+        if removed_dead {
+            persist_locked(&memory);
+        }
+        return;
+    }
     let mut good = Vec::with_capacity(MAX_GOOD_ENDPOINTS);
     good.push(endpoint.to_string());
     for known in &memory.good {

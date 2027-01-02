@@ -60,7 +60,7 @@ impl ResumeAccumulator {
     ) -> Result<Vec<BridgeStreamEvent>> {
         let events = parser.parse(event_name, data)?;
         for event in &events {
-            match event.kind.as_str() {
+            match event.kind {
                 "text" => {
                     self.text.push_str(&event.text);
                     if self.text.len() > MAX_RESUME_PARTIAL_BYTES {

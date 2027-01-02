@@ -232,6 +232,33 @@ impl Gateway {
         transports.insert(proxy_url.to_string(), transport.clone());
         Ok(transport)
     }
+
+    pub fn warp_bun_transport(
+        &self,
+        lease: &crate::warp::Lease,
+    ) -> Result<Arc<crate::httpx::Transport>> {
+        let key = format!("warp-direct://{:p}", Arc::as_ptr(lease.exit().tunnel()));
+        if let Some(transport) = self.proxy_bun.lock().get(&key) {
+            return Ok(transport.clone());
+        }
+        let dialer: Arc<dyn crate::httpx::Dialer> = Arc::new(
+            crate::warp::tunnel::TunnelDialer::new(lease.exit().tunnel().clone()),
+        );
+        let transport = Arc::new(pool::build_bun_transport_with_dialer(
+            &self.cfg,
+            None,
+            Some(dialer),
+        )?);
+        let mut transports = self.proxy_bun.lock();
+        if let Some(existing) = transports.get(&key) {
+            return Ok(existing.clone());
+        }
+        if transports.len() >= 64 {
+            transports.clear();
+        }
+        transports.insert(key, transport.clone());
+        Ok(transport)
+    }
 }
 
 #[derive(Clone)]
@@ -1271,6 +1298,8 @@ async fn send_prepared(
                 .bun_transport()
                 .ok_or_else(|| anyhow!("the anonymous exit has no Bun transport"))?;
             transport.execute(request).await?
+        } else if let Some(lease) = egress.lease.as_ref() {
+            gateway.warp_bun_transport(lease)?.execute(request).await?
         } else if let Some(proxy) = egress.proxy.as_ref() {
             gateway
                 .proxy_bun_transport(proxy.as_str())?
@@ -1547,8 +1576,15 @@ async fn attempt(
     payload.insert("model".into(), Value::String(target.model.clone()));
     let title_request = title::is_title_generation_request(payload);
     let stream = crate::jsonutil::get_bool(payload, "stream");
-    let payload_value = Value::Object(payload.clone());
-    let namespaces = client_tool_namespaces(&payload_value, external);
+    let (namespaces, custom_names) = if external == Protocol::Responses {
+        let payload_value = Value::Object(payload.clone());
+        (
+            client_tool_namespaces(&payload_value, external),
+            custom_tool_names(&payload_value, external),
+        )
+    } else {
+        (BTreeMap::new(), Vec::new())
+    };
     let mut prepared = if is_system_one {
         payload.clone()
     } else {
@@ -1573,8 +1609,8 @@ async fn attempt(
     for (name, namespace) in &namespaces {
         renames.declare_namespace(name, namespace);
     }
-    for name in custom_tool_names(&payload_value, external) {
-        renames.mark_custom(&name);
+    for name in &custom_names {
+        renames.mark_custom(name);
     }
     let v1 = upstream::is_v1_upstream(&target.base_url);
     if !v1 {

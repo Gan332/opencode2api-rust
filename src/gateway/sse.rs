@@ -4,7 +4,7 @@
 use crate::gateway::first_event::ByteStream;
 use crate::protocol::model::rename_stream_model;
 use crate::protocol::stream::{
-    split_sse_frames, BridgeStreamEncoder, BridgeStreamEvent, BridgeStreamParser,
+    visit_sse_frames, BridgeStreamEncoder, BridgeStreamEvent, BridgeStreamParser,
 };
 use crate::protocol::stream_resume::{
     resume_text_tail, trim_resumed_overlap, ResumeAccumulator, StreamResumer,
@@ -13,9 +13,11 @@ use crate::protocol::stream_resume::{
 use crate::protocol::tools::ToolRenames;
 use crate::protocol::Protocol;
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 
 pub const MAX_PENDING: usize = 16 << 20;
@@ -43,26 +45,57 @@ pub fn transcode_response_stream(
     })
 }
 
+struct ForwardDirect {
+    source: ByteStream,
+}
+
+impl Stream for ForwardDirect {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match self.source.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(chunk)));
+                }
+                Poll::Ready(Some(Err(_))) | Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+enum ForwardStream {
+    Direct(ForwardDirect),
+    Channel(mpsc::Receiver<Result<Bytes, Infallible>>),
+}
+
+impl Stream for ForwardStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.get_mut() {
+            Self::Direct(direct) => Pin::new(direct).poll_next(cx),
+            Self::Channel(receiver) => receiver.poll_recv(cx),
+        }
+    }
+}
+
 pub fn forward_response_stream(
     mut source: ByteStream,
     source_model: String,
     public_model: String,
-) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
-    let (sender, receiver) = mpsc::channel::<Result<Bytes, Infallible>>(32);
+) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     let passthrough =
         source_model.is_empty() || public_model.is_empty() || source_model == public_model;
+    if passthrough {
+        return ForwardStream::Direct(ForwardDirect { source });
+    }
+    let (sender, receiver) = mpsc::channel::<Result<Bytes, Infallible>>(32);
     tokio::spawn(async move {
-        if passthrough {
-            while let Some(chunk) = source.next().await {
-                let Ok(chunk) = chunk else {
-                    return;
-                };
-                if !chunk.is_empty() && sender.send(Ok(chunk)).await.is_err() {
-                    return;
-                }
-            }
-            return;
-        }
         let mut buffer = String::new();
         while let Some(chunk) = source.next().await {
             let chunk = match chunk {
@@ -95,13 +128,11 @@ pub fn forward_response_stream(
             let _ = sender.send(Ok(Bytes::from(buffer))).await;
         }
     });
-    futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|item| (item, receiver))
-    })
+    ForwardStream::Channel(receiver)
 }
 
 fn accumulate(acc: &mut ResumeAccumulator, event: &BridgeStreamEvent) {
-    match event.kind.as_str() {
+    match event.kind {
         "text" => {
             acc.text.push_str(&event.text);
             if acc.text.len() > MAX_RESUME_PARTIAL_BYTES {
@@ -149,6 +180,8 @@ async fn run_stream(
     let mut encoder = BridgeStreamEncoder::new(to, &model, &renames);
     let mut acc = ResumeAccumulator::default();
     let mut resumes = 0usize;
+    let track_resume =
+        resumer.is_some() && from == Protocol::Chat && to == Protocol::Chat && max_resumes > 0;
     let mut overlap_tail = String::new();
     let mut overlap_buffer = String::new();
     let mut overlap_pending = false;
@@ -180,19 +213,19 @@ async fn run_stream(
                 let end = consumed + length;
                 let frame = &buffer[consumed..end];
                 consumed = end;
-                for (name, data) in split_sse_frames(frame) {
-                    let events = match parser.parse(&name, &data) {
+                visit_sse_frames(frame, |name, data| {
+                    let events = match parser.parse(name, data.as_ref()) {
                         Ok(events) => events,
                         Err(_) => {
                             let error = BridgeStreamEvent {
-                                kind: "error".into(),
+                                kind: "error",
                                 error: "upstream SSE event could not be decoded".into(),
                                 error_type: "upstream_error".into(),
                                 ..Default::default()
                             };
                             let _ = encoder.emit(&error);
                             fatal = true;
-                            break;
+                            return false;
                         }
                     };
                     for mut event in events {
@@ -216,7 +249,9 @@ async fn run_stream(
                                 overlap_pending = false;
                                 let mut resumed = event.clone();
                                 resumed.text = trimmed;
-                                accumulate(&mut acc, &resumed);
+                                if track_resume {
+                                    accumulate(&mut acc, &resumed);
+                                }
                                 if encoder.emit(&resumed).is_err() {
                                     fatal = true;
                                     break;
@@ -228,7 +263,9 @@ async fn run_stream(
                             event.error = "upstream stream failed".into();
                             event.error_type = "upstream_error".into();
                         }
-                        accumulate(&mut acc, &event);
+                        if track_resume {
+                            accumulate(&mut acc, &event);
+                        }
                         let terminal = event.kind == "done" || event.kind == "error";
                         if encoder.emit(&event).is_err() {
                             fatal = true;
@@ -239,10 +276,8 @@ async fn run_stream(
                             break;
                         }
                     }
-                    if fatal || done {
-                        break;
-                    }
-                }
+                    !fatal && !done
+                });
                 if fatal || done {
                     frames_done = true;
                     break;
@@ -300,7 +335,7 @@ async fn run_stream(
             }
         }
         let error = BridgeStreamEvent {
-            kind: "error".into(),
+            kind: "error",
             error: if stream_failed {
                 "upstream SSE stream failed".into()
             } else {

@@ -218,7 +218,6 @@ struct Conn {
     write_rx: UnboundedReceiver<Vec<u8>>,
     write_pending: Vec<u8>,
     write_offset: usize,
-    read_buffer: Vec<u8>,
     closing: bool,
 }
 
@@ -362,6 +361,35 @@ impl Drop for Tunnel {
         if let Some(join) = self.join.get_mut().take() {
             let _ = join.join();
         }
+    }
+}
+
+/// Directly dials through a userspace WARP tunnel without the loopback SOCKS hop.
+pub struct TunnelDialer {
+    tunnel: Arc<Tunnel>,
+}
+
+impl TunnelDialer {
+    pub fn new(tunnel: Arc<Tunnel>) -> Self {
+        Self { tunnel }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::httpx::Dialer for TunnelDialer {
+    async fn dial(&self, address: &str) -> Result<crate::httpx::BoxStream> {
+        let target = if let Ok(address) = address.parse::<SocketAddr>() {
+            address
+        } else {
+            let mut resolved = tokio::net::lookup_host(address)
+                .await
+                .map_err(|error| anyhow!("resolve WARP dial target {address:?}: {error}"))?;
+            resolved
+                .next()
+                .ok_or_else(|| anyhow!("resolve WARP dial target {address:?}: no addresses"))?
+        };
+        let stream = self.tunnel.dial(target).await?;
+        Ok(Box::new(stream))
     }
 }
 
@@ -626,12 +654,9 @@ impl Device for WarpTunnelDevice {
 }
 
 fn smol_now() -> SmolInstant {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_millis() as i64)
-        .unwrap_or(0);
-    SmolInstant::from_millis(millis)
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    SmolInstant::from_millis(start.elapsed().as_millis() as i64)
 }
 
 struct StackState {
@@ -640,6 +665,9 @@ struct StackState {
     sockets: SocketSet<'static>,
     next_id: u64,
     conns: HashMap<u64, Conn>,
+    conn_ids: Vec<u64>,
+    finished: Vec<u64>,
+    read_buffer: Vec<u8>,
     dials: Vec<(SocketAddr, tokio::sync::oneshot::Sender<Result<WarpStream>>)>,
     notifier: Notifier,
 }
@@ -690,6 +718,9 @@ fn run_tunnel(
         sockets: SocketSet::new(Vec::new()),
         next_id: 1,
         conns: HashMap::new(),
+        conn_ids: Vec::new(),
+        finished: Vec::new(),
+        read_buffer: vec![0u8; 64 * 1024],
         dials: Vec::new(),
         notifier,
     };
@@ -719,7 +750,6 @@ fn run_tunnel(
             .interface
             .poll(now, &mut state.device, &mut state.sockets);
         service_conns(&mut state);
-        let now = smol_now();
         state
             .interface
             .poll(now, &mut state.device, &mut state.sockets);
@@ -771,7 +801,6 @@ fn service_dials(state: &mut StackState) {
                 write_rx,
                 write_pending: Vec::new(),
                 write_offset: 0,
-                read_buffer: vec![0u8; 32 * 1024],
                 closing: false,
             },
         );
@@ -784,22 +813,31 @@ fn service_dials(state: &mut StackState) {
 }
 
 fn service_conns(state: &mut StackState) {
-    let ids: Vec<u64> = state.conns.keys().copied().collect();
-    let mut finished = Vec::new();
-    for id in ids {
-        let Some(conn) = state.conns.get_mut(&id) else {
+    let StackState {
+        sockets,
+        conns,
+        conn_ids,
+        finished,
+        read_buffer,
+        ..
+    } = state;
+    conn_ids.clear();
+    conn_ids.extend(conns.keys().copied());
+    finished.clear();
+    for &id in conn_ids.iter() {
+        let Some(conn) = conns.get_mut(&id) else {
             continue;
         };
-        let socket = state.sockets.get_mut::<tcp::Socket>(conn.handle);
+        let socket = sockets.get_mut::<tcp::Socket>(conn.handle);
         if socket.can_recv() {
             loop {
                 if !socket.can_recv() {
                     break;
                 }
-                match socket.recv_slice(&mut conn.read_buffer) {
+                match socket.recv_slice(read_buffer.as_mut_slice()) {
                     Ok(0) => break,
                     Ok(size) => {
-                        let chunk = conn.read_buffer[..size].to_vec();
+                        let chunk = read_buffer[..size].to_vec();
                         if conn.read_tx.send(chunk).is_err() {
                             break;
                         }
@@ -852,9 +890,9 @@ fn service_conns(state: &mut StackState) {
             finished.push(id);
         }
     }
-    for id in finished {
-        if let Some(conn) = state.conns.remove(&id) {
-            state.sockets.remove(conn.handle);
+    for &id in finished.iter() {
+        if let Some(conn) = conns.remove(&id) {
+            sockets.remove(conn.handle);
         }
     }
 }
@@ -1001,11 +1039,41 @@ pub async fn probe_trace(
             break;
         }
         response.extend_from_slice(&chunk[..size]);
+        if trace_ready(&response) {
+            return parse_trace(&response).map_err(|error| anyhow!("WARP probe: {error}"));
+        }
         if response.len() > 128 * 1024 {
             break;
         }
     }
     parse_trace(&response).map_err(|error| anyhow!("WARP probe: {error}"))
+}
+
+fn trace_ready(response: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(response);
+    let body = match text.find("\r\n\r\n") {
+        Some(index) => &text[index + 4..],
+        None => match text.find("\n\n") {
+            Some(index) => &text[index + 2..],
+            None => return false,
+        },
+    };
+    let mut has_ip = false;
+    let mut has_warp = false;
+    for raw_line in body.split_inclusive('\n') {
+        if !raw_line.ends_with('\n') {
+            continue;
+        }
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if let Some((key, _)) = line.split_once('=') {
+            match key.trim() {
+                "ip" => has_ip = true,
+                "warp" => has_warp = true,
+                _ => {}
+            }
+        }
+    }
+    has_ip && has_warp
 }
 
 pub fn parse_trace(response: &[u8]) -> Result<IpAddr> {

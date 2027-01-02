@@ -13,6 +13,7 @@ use crate::protocol::response::{
 use crate::protocol::tools::ToolRenames;
 use crate::protocol::Protocol;
 use anyhow::{bail, Result};
+use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -22,7 +23,7 @@ pub const MAX_SSE_FRAME_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Debug, Default)]
 pub struct BridgeStreamEvent {
-    pub kind: String,
+    pub kind: &'static str,
     pub response_id: String,
     pub model: String,
     pub text: String,
@@ -38,12 +39,91 @@ pub struct BridgeStreamEvent {
 }
 
 impl BridgeStreamEvent {
-    pub fn kind(kind: &str) -> Self {
+    pub fn kind(kind: &'static str) -> Self {
         Self {
-            kind: kind.to_string(),
+            kind,
             ..Default::default()
         }
     }
+}
+
+#[derive(Deserialize)]
+struct FastChatChunk<'a> {
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    usage: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    choices: Option<Vec<FastChatChoice<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct FastChatChoice<'a> {
+    #[serde(default)]
+    delta: Option<FastChatDelta<'a>>,
+    #[serde(default, borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize, Default)]
+struct FastChatDelta<'a> {
+    #[serde(default, borrow)]
+    reasoning_content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(default)]
+    tool_calls: Option<serde::de::IgnoredAny>,
+}
+
+fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct FastAnthropicDeltaEvent<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: Option<Cow<'a, str>>,
+    #[serde(default)]
+    delta: Option<FastAnthropicDelta<'a>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    index: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct FastAnthropicDelta<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    signature: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    partial_json: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct FastResponsesDelta<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    delta: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    item_id: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    output_index: Option<Value>,
 }
 
 #[derive(Default)]
@@ -76,6 +156,24 @@ impl BridgeStreamParser {
             }
             return Ok(vec![BridgeStreamEvent::kind("done")]);
         }
+        match self.protocol {
+            Protocol::Chat => {
+                if let Some(events) = self.parse_chat_fast(event_name, data) {
+                    return Ok(events);
+                }
+            }
+            Protocol::Anthropic => {
+                if let Some(events) = self.parse_anthropic_fast(event_name, data) {
+                    return Ok(events);
+                }
+            }
+            Protocol::Responses => {
+                if let Some(events) = self.parse_responses_fast(event_name, data) {
+                    return Ok(events);
+                }
+            }
+            Protocol::SystemOne => {}
+        }
         let value: JMap = serde_json::from_str(data)
             .map_err(|error| anyhow::anyhow!("invalid upstream SSE JSON: {error}"))?;
         let value = Value::Object(value);
@@ -87,12 +185,186 @@ impl BridgeStreamParser {
         }
     }
 
+    fn parse_chat_fast(&mut self, event_name: &str, data: &str) -> Option<Vec<BridgeStreamEvent>> {
+        if event_name == "error" {
+            return None;
+        }
+        let chunk = serde_json::from_str::<FastChatChunk<'_>>(data).ok()?;
+        if chunk.error.is_some() || chunk.usage.is_some() {
+            return None;
+        }
+        if let Some(choices) = chunk.choices.as_ref() {
+            for choice in choices {
+                if choice.error.is_some() || choice.finish_reason.is_some() {
+                    return None;
+                }
+                if choice
+                    .delta
+                    .as_ref()
+                    .and_then(|delta| delta.tool_calls.as_ref())
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+        }
+        let mut events = Vec::with_capacity(4);
+        if !self.started {
+            if let Some(id) = chunk.id.as_deref().filter(|id| !id.is_empty()) {
+                self.started = true;
+                events.push(BridgeStreamEvent {
+                    kind: "start",
+                    response_id: id.to_string(),
+                    model: chunk.model.as_deref().unwrap_or_default().to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+        if let Some(choices) = chunk.choices {
+            for choice in choices {
+                let Some(delta) = choice.delta else {
+                    continue;
+                };
+                let reasoning = delta
+                    .reasoning_content
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .or(delta.reasoning.as_deref())
+                    .unwrap_or_default();
+                if !reasoning.is_empty() {
+                    events.push(BridgeStreamEvent {
+                        kind: "reasoning",
+                        text: reasoning.to_string(),
+                        ..Default::default()
+                    });
+                }
+                let text = delta.content.as_deref().unwrap_or_default();
+                if !text.is_empty() {
+                    events.push(BridgeStreamEvent {
+                        kind: "text",
+                        text: text.to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        Some(events)
+    }
+
+    fn parse_anthropic_fast(
+        &mut self,
+        event_name: &str,
+        data: &str,
+    ) -> Option<Vec<BridgeStreamEvent>> {
+        if event_name != "content_block_delta" {
+            return None;
+        }
+        let event = serde_json::from_str::<FastAnthropicDeltaEvent<'_>>(data).ok()?;
+        let type_name = event
+            .event_type
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(event_name);
+        if type_name != "content_block_delta" {
+            return None;
+        }
+        let index = event.index;
+        let Some(delta) = event.delta else {
+            return Some(Vec::new());
+        };
+        let kind = delta.kind.as_deref().unwrap_or_default();
+        match kind {
+            "thinking_delta" => Some(vec![BridgeStreamEvent {
+                kind: "reasoning",
+                text: delta.thinking.as_deref().unwrap_or_default().to_string(),
+                ..Default::default()
+            }]),
+            "signature_delta" => Some(vec![BridgeStreamEvent {
+                kind: "reasoning_signature",
+                signature: delta.signature.as_deref().unwrap_or_default().to_string(),
+                ..Default::default()
+            }]),
+            "text_delta" => Some(vec![BridgeStreamEvent {
+                kind: "text",
+                text: delta.text.as_deref().unwrap_or_default().to_string(),
+                ..Default::default()
+            }]),
+            "input_json_delta" => Some(vec![BridgeStreamEvent {
+                kind: "tool_delta",
+                tool_key: index
+                    .as_ref()
+                    .map(|index| index.to_string())
+                    .unwrap_or_default(),
+                text: delta
+                    .partial_json
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_string(),
+                ..Default::default()
+            }]),
+            _ => None,
+        }
+    }
+
+    fn parse_responses_fast(
+        &mut self,
+        event_name: &str,
+        data: &str,
+    ) -> Option<Vec<BridgeStreamEvent>> {
+        if !matches!(
+            event_name,
+            "response.output_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.function_call_arguments.delta"
+        ) {
+            return None;
+        }
+        let event = serde_json::from_str::<FastResponsesDelta<'_>>(data).ok()?;
+        let type_name = event
+            .event_type
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(event_name);
+        let delta = event.delta.as_deref().unwrap_or_default();
+        match type_name {
+            "response.output_text.delta" => Some(vec![BridgeStreamEvent {
+                kind: "text",
+                text: delta.to_string(),
+                ..Default::default()
+            }]),
+            "response.reasoning_summary_text.delta" => {
+                let key =
+                    responses_fast_tool_key(event.item_id.as_deref(), event.output_index.as_ref());
+                self.response_reasoning.insert(key, true);
+                Some(vec![BridgeStreamEvent {
+                    kind: "reasoning",
+                    text: delta.to_string(),
+                    ..Default::default()
+                }])
+            }
+            "response.function_call_arguments.delta" => {
+                let key =
+                    responses_fast_tool_key(event.item_id.as_deref(), event.output_index.as_ref());
+                self.response_args.insert(key.clone(), true);
+                Some(vec![BridgeStreamEvent {
+                    kind: "tool_delta",
+                    tool_key: key.clone(),
+                    tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
+                    tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
+                    text: delta.to_string(),
+                    ..Default::default()
+                }])
+            }
+            _ => None,
+        }
+    }
+
     fn parse_chat_event(&mut self, event_name: &str, value: &Value) -> Vec<BridgeStreamEvent> {
         let mut events = Vec::with_capacity(4);
         let object = value.as_object();
         if event_name == "error" {
             return vec![BridgeStreamEvent {
-                kind: "error".into(),
+                kind: "error",
                 error: stream_error_message(value, "upstream Chat stream error"),
                 error_type: stream_error_type(value),
                 ..Default::default()
@@ -101,7 +373,7 @@ impl BridgeStreamParser {
         if let Some(raw_error) = object.and_then(|map| map.get("error")) {
             if !raw_error.is_null() {
                 return vec![BridgeStreamEvent {
-                    kind: "error".into(),
+                    kind: "error",
                     error: stream_error_message(value, "upstream Chat stream error"),
                     error_type: stream_error_type(value),
                     ..Default::default()
@@ -113,7 +385,7 @@ impl BridgeStreamParser {
             if !id.is_empty() {
                 self.started = true;
                 events.push(BridgeStreamEvent {
-                    kind: "start".into(),
+                    kind: "start",
                     response_id: id,
                     model: string_of(value, "model"),
                     ..Default::default()
@@ -126,7 +398,7 @@ impl BridgeStreamParser {
         {
             if !usage_map.is_empty() {
                 events.push(BridgeStreamEvent {
-                    kind: "usage".into(),
+                    kind: "usage",
                     usage: Some(decode_openai_usage(Some(usage_map))),
                     ..Default::default()
                 });
@@ -153,7 +425,7 @@ impl BridgeStreamParser {
                 .unwrap_or_default();
             if !reasoning.is_empty() {
                 events.push(BridgeStreamEvent {
-                    kind: "reasoning".into(),
+                    kind: "reasoning",
                     text: reasoning.to_string(),
                     ..Default::default()
                 });
@@ -164,7 +436,7 @@ impl BridgeStreamParser {
                 .unwrap_or_default();
             if !text.is_empty() {
                 events.push(BridgeStreamEvent {
-                    kind: "text".into(),
+                    kind: "text",
                     text: text.to_string(),
                     ..Default::default()
                 });
@@ -213,7 +485,7 @@ impl BridgeStreamParser {
                         if !self.tools.get(&key).copied().unwrap_or(false) && has_name {
                             self.tools.insert(key.clone(), true);
                             events.push(BridgeStreamEvent {
-                                kind: "tool_start".into(),
+                                kind: "tool_start",
                                 tool_key: key.clone(),
                                 tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
                                 tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
@@ -221,7 +493,7 @@ impl BridgeStreamParser {
                             });
                         }
                         events.push(BridgeStreamEvent {
-                            kind: "tool_delta".into(),
+                            kind: "tool_delta",
                             tool_key: key.clone(),
                             tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
                             tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
@@ -235,7 +507,7 @@ impl BridgeStreamParser {
             if !stop.is_empty() {
                 if is_stream_error_finish(&stop) {
                     events.push(BridgeStreamEvent {
-                        kind: "error".into(),
+                        kind: "error",
                         error: jsonutil::first_string(&[
                             string_at(raw, &["error", "message"]),
                             "upstream Chat stream failed".into(),
@@ -254,7 +526,7 @@ impl BridgeStreamParser {
                     if !self.tools.get(&key).copied().unwrap_or(false) && has_name {
                         self.tools.insert(key.clone(), true);
                         events.push(BridgeStreamEvent {
-                            kind: "tool_start".into(),
+                            kind: "tool_start",
                             tool_key: key.clone(),
                             tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
                             tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
@@ -263,7 +535,7 @@ impl BridgeStreamParser {
                     }
                 }
                 events.push(BridgeStreamEvent {
-                    kind: "finish".into(),
+                    kind: "finish",
                     stop,
                     ..Default::default()
                 });
@@ -289,7 +561,7 @@ impl BridgeStreamParser {
                     .and_then(|map| map.get("message"))
                     .unwrap_or(&null);
                 let mut events = vec![BridgeStreamEvent {
-                    kind: "start".into(),
+                    kind: "start",
                     response_id: string_of(message, "id"),
                     model: string_of(message, "model"),
                     ..Default::default()
@@ -301,7 +573,7 @@ impl BridgeStreamParser {
                 {
                     if !usage_map.is_empty() {
                         events.push(BridgeStreamEvent {
-                            kind: "usage".into(),
+                            kind: "usage",
                             usage: Some(decode_anthropic_usage(Some(usage_map))),
                             ..Default::default()
                         });
@@ -326,7 +598,7 @@ impl BridgeStreamParser {
                         let thinking = string_of(block, "thinking");
                         if !thinking.is_empty() {
                             events.push(BridgeStreamEvent {
-                                kind: "reasoning".into(),
+                                kind: "reasoning",
                                 text: thinking,
                                 ..Default::default()
                             });
@@ -334,7 +606,7 @@ impl BridgeStreamParser {
                         let signature = string_of(block, "signature");
                         if !signature.is_empty() {
                             events.push(BridgeStreamEvent {
-                                kind: "reasoning_signature".into(),
+                                kind: "reasoning_signature",
                                 signature,
                                 ..Default::default()
                             });
@@ -342,14 +614,14 @@ impl BridgeStreamParser {
                         Ok(events)
                     }
                     "redacted_thinking" => Ok(vec![BridgeStreamEvent {
-                        kind: "reasoning".into(),
+                        kind: "reasoning",
                         encrypted: string_of(block, "data"),
                         ..Default::default()
                     }]),
                     "tool_use" => {
                         self.tools.insert(key.clone(), true);
                         Ok(vec![BridgeStreamEvent {
-                            kind: "tool_start".into(),
+                            kind: "tool_start",
                             tool_key: key,
                             tool_id: string_of(block, "id"),
                             tool_name: string_of(block, "name"),
@@ -360,7 +632,7 @@ impl BridgeStreamParser {
                         let text = string_of(block, "text");
                         if !text.is_empty() {
                             Ok(vec![BridgeStreamEvent {
-                                kind: "text".into(),
+                                kind: "text",
                                 text,
                                 ..Default::default()
                             }])
@@ -384,22 +656,22 @@ impl BridgeStreamParser {
                     .unwrap_or_default();
                 Ok(match str_of(delta, "type") {
                     "thinking_delta" => vec![BridgeStreamEvent {
-                        kind: "reasoning".into(),
+                        kind: "reasoning",
                         text: string_of(delta, "thinking"),
                         ..Default::default()
                     }],
                     "signature_delta" => vec![BridgeStreamEvent {
-                        kind: "reasoning_signature".into(),
+                        kind: "reasoning_signature",
                         signature: string_of(delta, "signature"),
                         ..Default::default()
                     }],
                     "text_delta" => vec![BridgeStreamEvent {
-                        kind: "text".into(),
+                        kind: "text",
                         text: string_of(delta, "text"),
                         ..Default::default()
                     }],
                     "input_json_delta" => vec![BridgeStreamEvent {
-                        kind: "tool_delta".into(),
+                        kind: "tool_delta",
                         tool_key: key,
                         text: string_of(delta, "partial_json"),
                         ..Default::default()
@@ -416,7 +688,7 @@ impl BridgeStreamParser {
                 {
                     if !usage_map.is_empty() {
                         events.push(BridgeStreamEvent {
-                            kind: "usage".into(),
+                            kind: "usage",
                             usage: Some(decode_anthropic_usage(Some(usage_map))),
                             ..Default::default()
                         });
@@ -426,7 +698,7 @@ impl BridgeStreamParser {
                 if !stop.is_empty() {
                     if is_stream_error_finish(&stop) {
                         events.push(BridgeStreamEvent {
-                            kind: "error".into(),
+                            kind: "error",
                             error: "upstream Anthropic stream failed".into(),
                             error_type: "upstream_error".into(),
                             ..Default::default()
@@ -434,7 +706,7 @@ impl BridgeStreamParser {
                         return Ok(events);
                     }
                     events.push(BridgeStreamEvent {
-                        kind: "finish".into(),
+                        kind: "finish",
                         stop,
                         ..Default::default()
                     });
@@ -443,7 +715,7 @@ impl BridgeStreamParser {
             }
             "message_stop" => Ok(vec![BridgeStreamEvent::kind("done")]),
             "error" => Ok(vec![BridgeStreamEvent {
-                kind: "error".into(),
+                kind: "error",
                 error: jsonutil::first_string(&[
                     string_at(value, &["error", "message"]),
                     "upstream Anthropic stream error".into(),
@@ -465,7 +737,7 @@ impl BridgeStreamParser {
         }
         match type_name {
             "error" => vec![BridgeStreamEvent {
-                kind: "error".into(),
+                kind: "error",
                 error: stream_error_message(value, "upstream Responses stream error"),
                 error_type: stream_error_type(value),
                 ..Default::default()
@@ -473,7 +745,7 @@ impl BridgeStreamParser {
             "response.created" => {
                 let response = value.as_object().and_then(|map| map.get("response"));
                 vec![BridgeStreamEvent {
-                    kind: "start".into(),
+                    kind: "start",
                     response_id: response
                         .map(|response| string_of(response, "id"))
                         .unwrap_or_default(),
@@ -484,7 +756,7 @@ impl BridgeStreamParser {
                 }]
             }
             "response.output_text.delta" => vec![BridgeStreamEvent {
-                kind: "text".into(),
+                kind: "text",
                 text: string_of(value, "delta"),
                 ..Default::default()
             }],
@@ -492,7 +764,7 @@ impl BridgeStreamParser {
                 let key = response_tool_key(value, None);
                 self.response_reasoning.insert(key, true);
                 vec![BridgeStreamEvent {
-                    kind: "reasoning".into(),
+                    kind: "reasoning",
                     text: string_of(value, "delta"),
                     ..Default::default()
                 }]
@@ -514,7 +786,7 @@ impl BridgeStreamParser {
                     {
                         self.tools.insert(key.clone(), true);
                         return vec![BridgeStreamEvent {
-                            kind: "tool_start".into(),
+                            kind: "tool_start",
                             tool_key: key.clone(),
                             tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
                             tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
@@ -528,7 +800,7 @@ impl BridgeStreamParser {
                 let key = response_tool_key(value, None);
                 self.response_args.insert(key.clone(), true);
                 vec![BridgeStreamEvent {
-                    kind: "tool_delta".into(),
+                    kind: "tool_delta",
                     tool_key: key.clone(),
                     tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
                     tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
@@ -541,7 +813,7 @@ impl BridgeStreamParser {
                 if !self.response_args.get(&key).copied().unwrap_or(false) {
                     self.response_args.insert(key.clone(), true);
                     return vec![BridgeStreamEvent {
-                        kind: "tool_delta".into(),
+                        kind: "tool_delta",
                         tool_key: key.clone(),
                         tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
                         tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
@@ -565,7 +837,7 @@ impl BridgeStreamParser {
                     let blocks = crate::protocol::content::decode_responses_reasoning(item);
                     if let Some(block) = blocks.first() {
                         return vec![BridgeStreamEvent {
-                            kind: "reasoning".into(),
+                            kind: "reasoning",
                             text: block.text.clone(),
                             encrypted: block.encrypted.clone(),
                             ..Default::default()
@@ -580,7 +852,7 @@ impl BridgeStreamParser {
                     if !self.tools.get(&key).copied().unwrap_or(false) {
                         self.tools.insert(key.clone(), true);
                         events.push(BridgeStreamEvent {
-                            kind: "tool_start".into(),
+                            kind: "tool_start",
                             tool_key: key.clone(),
                             tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
                             tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
@@ -591,7 +863,7 @@ impl BridgeStreamParser {
                         let arguments = string_of(item, "arguments");
                         if !arguments.is_empty() {
                             events.push(BridgeStreamEvent {
-                                kind: "tool_delta".into(),
+                                kind: "tool_delta",
                                 tool_key: key,
                                 text: arguments,
                                 ..Default::default()
@@ -622,14 +894,14 @@ impl BridgeStreamParser {
                     if let Some(usage) = usage_map {
                         if !usage.is_empty() {
                             events.push(BridgeStreamEvent {
-                                kind: "usage".into(),
+                                kind: "usage",
                                 usage: Some(decode_openai_usage(Some(usage))),
                                 ..Default::default()
                             });
                         }
                     }
                     events.push(BridgeStreamEvent {
-                        kind: "error".into(),
+                        kind: "error",
                         error: message,
                         error_type: jsonutil::first_string(&[
                             string_at(response, &["error", "code"]),
@@ -651,14 +923,14 @@ impl BridgeStreamParser {
                 if let Some(usage) = usage_map {
                     if !usage.is_empty() {
                         events.push(BridgeStreamEvent {
-                            kind: "usage".into(),
+                            kind: "usage",
                             usage: Some(decode_openai_usage(Some(usage))),
                             ..Default::default()
                         });
                     }
                 }
                 events.push(BridgeStreamEvent {
-                    kind: "finish".into(),
+                    kind: "finish",
                     stop,
                     ..Default::default()
                 });
@@ -718,6 +990,17 @@ fn merge_tool_name(current: &str, fragment: &str) -> String {
         return fragment.to_string();
     }
     format!("{current}{fragment}")
+}
+
+fn responses_fast_tool_key(item_id: Option<&str>, output_index: Option<&Value>) -> String {
+    if let Some(id) = item_id {
+        if !id.is_empty() {
+            return id.to_string();
+        }
+    }
+    output_index
+        .map(|value| value.to_string())
+        .unwrap_or_default()
 }
 
 fn response_tool_key(event: &Value, item: Option<&Value>) -> String {
@@ -883,7 +1166,7 @@ impl BridgeStreamEncoder {
         }
         if !self.started
             && matches!(
-                event.kind.as_str(),
+                event.kind,
                 "start"
                     | "reasoning"
                     | "reasoning_signature"
@@ -894,7 +1177,7 @@ impl BridgeStreamEncoder {
         {
             self.start()?;
         }
-        match event.kind.as_str() {
+        match event.kind {
             "reasoning" => {
                 if event.encrypted.is_empty() {
                     if event.text.is_empty() {
@@ -1948,7 +2231,22 @@ fn write_json_string(out: &mut String, value: &str) {
 }
 
 fn write_i64(out: &mut String, value: i64) {
-    let _ = write!(out, "{value}");
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut number = value.unsigned_abs();
+    let mut buffer = [0u8; 20];
+    let mut index = buffer.len();
+    while number > 0 {
+        index -= 1;
+        buffer[index] = b'0' + (number % 10) as u8;
+        number /= 10;
+    }
+    if value < 0 {
+        out.push('-');
+    }
+    out.push_str(std::str::from_utf8(&buffer[index..]).unwrap_or_default());
 }
 
 fn stripped_id(id: &str) -> &str {
@@ -1973,38 +2271,54 @@ fn write_prefixed_json_string(out: &mut String, prefix: &str, id: &str) {
     out.push('"');
 }
 
-/// Splits a complete SSE payload into `(event, data)` frames.
-pub fn split_sse_frames(input: &str) -> Vec<(String, String)> {
-    let mut frames = Vec::new();
-    let mut event = String::new();
-    let mut data = String::new();
-    let mut has_data = false;
+/// Visits complete SSE frames in `input` without allocating single-line payloads.
+pub fn visit_sse_frames<'a>(input: &'a str, mut visit: impl FnMut(&'a str, Cow<'a, str>) -> bool) {
+    let mut event = "";
+    let mut data: Option<Cow<'a, str>> = None;
     for raw_line in input.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.is_empty() {
-            if has_data {
-                frames.push((std::mem::take(&mut event), std::mem::take(&mut data)));
-                has_data = false;
-            } else {
-                event.clear();
-                data.clear();
+            if let Some(payload) = data.take() {
+                if !visit(event, payload) {
+                    return;
+                }
             }
+            event = "";
             continue;
         }
         if let Some(rest) = line.strip_prefix("event:") {
-            event = rest.trim().to_string();
+            event = rest.trim();
         } else if let Some(rest) = line.strip_prefix("data:") {
             let rest = rest.trim_start();
-            if has_data {
-                data.push('\n');
-            }
-            data.push_str(rest);
-            has_data = true;
+            data = match data.take() {
+                Some(Cow::Borrowed(existing)) => {
+                    let mut combined = String::with_capacity(existing.len() + 1 + rest.len());
+                    combined.push_str(existing);
+                    combined.push('\n');
+                    combined.push_str(rest);
+                    Some(Cow::Owned(combined))
+                }
+                Some(Cow::Owned(mut existing)) => {
+                    existing.push('\n');
+                    existing.push_str(rest);
+                    Some(Cow::Owned(existing))
+                }
+                None => Some(Cow::Borrowed(rest)),
+            };
         }
     }
-    if has_data {
-        frames.push((event, data));
+    if let Some(payload) = data {
+        let _ = visit(event, payload);
     }
+}
+
+/// Splits a complete SSE payload into `(event, data)` frames.
+pub fn split_sse_frames(input: &str) -> Vec<(String, String)> {
+    let mut frames = Vec::new();
+    visit_sse_frames(input, |event, data| {
+        frames.push((event.to_string(), data.into_owned()));
+        true
+    });
     frames
 }
 
@@ -2025,7 +2339,7 @@ pub fn transcode_buffer(
             Ok(events) => events,
             Err(error) => {
                 let _ = emitter.emit(&BridgeStreamEvent {
-                    kind: "error".into(),
+                    kind: "error",
                     error: "upstream SSE event could not be decoded".into(),
                     error_type: "upstream_error".into(),
                     ..Default::default()
@@ -2050,7 +2364,7 @@ pub fn transcode_buffer(
     }
     if !emitter.started || !emitter.done {
         let _ = emitter.emit(&BridgeStreamEvent {
-            kind: "error".into(),
+            kind: "error",
             error: "upstream SSE stream ended before a terminal event".into(),
             error_type: "upstream_error".into(),
             ..Default::default()
@@ -2076,7 +2390,7 @@ pub fn collapse_stream(data: &[u8], protocol: Protocol, model: &str) -> Result<V
     for (event_name, payload) in split_sse_frames(&text) {
         let events = parser.parse(&event_name, &payload)?;
         for event in events {
-            match event.kind.as_str() {
+            match event.kind {
                 "done" => terminated = true,
                 "error" => {
                     error = Some(event.error);

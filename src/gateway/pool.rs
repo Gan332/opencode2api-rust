@@ -48,8 +48,17 @@ pub struct ProxyTransports {
 }
 
 pub fn build_bun_transport(cfg: &Config, proxy: Option<url::Url>) -> Result<httpx::Transport> {
+    build_bun_transport_with_dialer(cfg, proxy, None)
+}
+
+pub fn build_bun_transport_with_dialer(
+    cfg: &Config,
+    proxy: Option<url::Url>,
+    dialer: Option<Arc<dyn httpx::Dialer>>,
+) -> Result<httpx::Transport> {
     httpx::Transport::new(httpx::TransportOptions {
         proxy,
+        dialer,
         connect_timeout: Duration::from_secs(cfg.performance.connect_timeout_seconds.max(1) as u64),
         response_header_timeout: cfg
             .performance

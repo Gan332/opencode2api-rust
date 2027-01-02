@@ -205,11 +205,12 @@ pub fn encode_bridge_response(
     if response.id.is_empty() {
         response.id = identity::random_id("resp", 12);
     }
-    if is_tool_stop(&response.stop) {
-        response.tools = usable_tool_blocks(&response.tools);
-        if response.tools.is_empty() {
-            response.stop = "stop".into();
-        }
+    response.tools = usable_tool_blocks(&response.tools)
+        .into_iter()
+        .filter(|tool| !renames.is_blocked_official(&tool.name))
+        .collect();
+    if is_tool_stop(&response.stop) && response.tools.is_empty() {
+        response.stop = "stop".into();
     }
     match protocol {
         Protocol::Chat => {
@@ -615,6 +616,20 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
         changed
     }
 
+    fn blocked_name(name: &str, renames: &ToolRenames) -> bool {
+        renames.is_blocked_official(name)
+    }
+
+    fn is_blocked_item(item: &JMap, renames: &ToolRenames) -> bool {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if kind != "function_call" && kind != "custom_tool_call" {
+            return false;
+        }
+        item.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| blocked_name(name, renames))
+    }
+
     fn rename_item(item: &mut JMap, renames: &ToolRenames) -> bool {
         match item.get("type").and_then(Value::as_str).unwrap_or_default() {
             "function_call" => {
@@ -650,22 +665,84 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
         true
     }
 
-    fn rename_call_list(container: &mut JMap, renames: &ToolRenames) -> bool {
+    fn rename_call_list(container: &mut JMap, renames: &ToolRenames) -> (bool, bool) {
         let mut changed = false;
-        if let Some(Value::Array(calls)) = container.get_mut("tool_calls") {
-            for raw in calls {
-                if let Some(call) = raw.as_object_mut() {
-                    if let Some(Value::Object(function)) = call.get_mut("function") {
-                        if rename(function, renames) {
-                            changed = true;
+        let mut removed_blocked = false;
+        match container.remove("tool_calls") {
+            Some(Value::Array(calls)) => {
+                let before = calls.len();
+                let mut kept = Vec::with_capacity(before);
+                for raw in calls {
+                    match raw {
+                        Value::Object(mut call) => {
+                            let name = call
+                                .get("function")
+                                .and_then(Value::as_object)
+                                .and_then(|function| function.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            if blocked_name(&name, renames) {
+                                changed = true;
+                                removed_blocked = true;
+                                continue;
+                            }
+                            if let Some(Value::Object(function)) = call.get_mut("function") {
+                                if rename(function, renames) {
+                                    changed = true;
+                                }
+                            }
+                            kept.push(Value::Object(call));
                         }
+                        other => kept.push(other),
                     }
                 }
+                if kept.len() != before {
+                    changed = true;
+                }
+                if !kept.is_empty() {
+                    container.insert("tool_calls".into(), Value::Array(kept));
+                }
             }
+            Some(other) => {
+                container.insert("tool_calls".into(), other);
+            }
+            None => {}
         }
-        if let Some(Value::Object(function)) = container.get_mut("function_call") {
+        let remove_function_call = container
+            .get("function_call")
+            .and_then(Value::as_object)
+            .map(|function| {
+                function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| blocked_name(name, renames))
+            })
+            .unwrap_or(false);
+        if remove_function_call {
+            container.remove("function_call");
+            changed = true;
+            removed_blocked = true;
+        } else if let Some(Value::Object(function)) = container.get_mut("function_call") {
             if rename(function, renames) {
                 changed = true;
+            }
+        }
+        (changed, removed_blocked)
+    }
+
+    fn filter_items(items: &mut Vec<Value>, renames: &ToolRenames) -> bool {
+        let before = items.len();
+        items.retain(|raw| {
+            !raw.as_object()
+                .is_some_and(|item| is_blocked_item(item, renames))
+        });
+        let mut changed = before != items.len();
+        for raw in items.iter_mut() {
+            if let Some(item) = raw.as_object_mut() {
+                if rename_item(item, renames) {
+                    changed = true;
+                }
             }
         }
         changed
@@ -676,47 +753,96 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
         Protocol::Chat => {
             if let Some(Value::Array(choices)) = payload.get_mut("choices") {
                 for raw in choices {
-                    if let Some(choice) = raw.as_object_mut() {
-                        for key in ["message", "delta"] {
-                            if let Some(Value::Object(container)) = choice.get_mut(key) {
-                                if rename_call_list(container, renames) {
-                                    changed = true;
-                                }
+                    let Some(choice) = raw.as_object_mut() else {
+                        continue;
+                    };
+                    let mut removed_blocked = false;
+                    for key in ["message", "delta"] {
+                        if let Some(Value::Object(container)) = choice.get_mut(key) {
+                            let (call_changed, call_removed) = rename_call_list(container, renames);
+                            if call_changed {
+                                changed = true;
                             }
+                            if call_removed {
+                                removed_blocked = true;
+                            }
+                        }
+                    }
+                    let has_tools = choice
+                        .get("message")
+                        .and_then(Value::as_object)
+                        .is_some_and(|message| {
+                            message
+                                .get("tool_calls")
+                                .and_then(Value::as_array)
+                                .is_some_and(|calls| !calls.is_empty())
+                                || message.get("function_call").is_some_and(Value::is_object)
+                        })
+                        || choice
+                            .get("delta")
+                            .and_then(Value::as_object)
+                            .is_some_and(|delta| {
+                                delta
+                                    .get("tool_calls")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|calls| !calls.is_empty())
+                                    || delta.get("function_call").is_some_and(Value::is_object)
+                            });
+                    if removed_blocked && !has_tools {
+                        let finish = choice
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if finish == "tool_calls" || finish == "function_call" {
+                            choice.insert("finish_reason".into(), Value::String("stop".into()));
+                            changed = true;
                         }
                     }
                 }
             }
         }
         Protocol::Responses => {
-            if let Some(Value::Object(item)) = payload.get_mut("item") {
+            let remove_item = payload
+                .get("item")
+                .and_then(Value::as_object)
+                .is_some_and(|item| is_blocked_item(item, renames));
+            if remove_item {
+                payload.remove("item");
+                changed = true;
+            } else if let Some(Value::Object(item)) = payload.get_mut("item") {
                 if rename_item(item, renames) {
                     changed = true;
                 }
             }
             if let Some(Value::Array(output)) = payload.get_mut("output") {
-                for raw in output {
-                    if let Some(item) = raw.as_object_mut() {
-                        if rename_item(item, renames) {
-                            changed = true;
-                        }
-                    }
+                if filter_items(output, renames) {
+                    changed = true;
                 }
             }
             if let Some(Value::Object(response)) = payload.get_mut("response") {
                 if let Some(Value::Array(output)) = response.get_mut("output") {
-                    for raw in output {
-                        if let Some(item) = raw.as_object_mut() {
-                            if rename_item(item, renames) {
-                                changed = true;
-                            }
-                        }
+                    if filter_items(output, renames) {
+                        changed = true;
                     }
                 }
             }
         }
         Protocol::Anthropic => {
-            if let Some(Value::Object(block)) = payload.get_mut("content_block") {
+            let remove_block = payload
+                .get("content_block")
+                .and_then(Value::as_object)
+                .is_some_and(|block| {
+                    block.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| blocked_name(name, renames))
+                });
+            if remove_block {
+                payload.remove("content_block");
+                changed = true;
+            } else if let Some(Value::Object(block)) = payload.get_mut("content_block") {
                 if block.get("type").and_then(Value::as_str) == Some("tool_use")
                     && rename(block, renames)
                 {
@@ -724,14 +850,42 @@ pub fn rename_tool_in_map(payload: &mut JMap, protocol: Protocol, renames: &Tool
                 }
             }
             if let Some(Value::Array(content)) = payload.get_mut("content") {
-                for raw in content {
-                    if let Some(block) = raw.as_object_mut() {
-                        if block.get("type").and_then(Value::as_str) == Some("tool_use")
-                            && rename(block, renames)
-                        {
-                            changed = true;
+                let existing = std::mem::take(content);
+                let mut kept = Vec::with_capacity(existing.len());
+                let mut removed = false;
+                for raw in existing {
+                    match raw {
+                        Value::Object(mut block) => {
+                            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                let name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if blocked_name(&name, renames) {
+                                    removed = true;
+                                    changed = true;
+                                    continue;
+                                }
+                                if rename(&mut block, renames) {
+                                    changed = true;
+                                }
+                            }
+                            kept.push(Value::Object(block));
                         }
+                        other => kept.push(other),
                     }
+                }
+                let has_tool_use = kept
+                    .iter()
+                    .any(|raw| raw.get("type").and_then(Value::as_str) == Some("tool_use"));
+                *content = kept;
+                if removed
+                    && !has_tool_use
+                    && payload.get("stop_reason").and_then(Value::as_str) == Some("tool_use")
+                {
+                    payload.insert("stop_reason".into(), Value::String("end_turn".into()));
+                    changed = true;
                 }
             }
         }

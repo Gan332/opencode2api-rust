@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::Duration as StdDuration;
@@ -955,6 +955,9 @@ fn random_u64() -> u64 {
     rand::thread_rng().gen()
 }
 
+static PROBE_TLS: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
+    OnceLock::new();
+
 /// Reads the tunnel's public egress address from the Cloudflare trace endpoint.
 pub async fn probe_trace(
     tunnel: &Tunnel,
@@ -962,8 +965,15 @@ pub async fn probe_trace(
     server_name: &str,
 ) -> Result<IpAddr> {
     let stream = tunnel.dial(address).await?;
-    let config = crate::httpx::bun::bun_tls_config()?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let config = PROBE_TLS
+        .get_or_init(|| {
+            crate::httpx::bun::bun_tls_config()
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(|error| anyhow!("WARP probe TLS config: {error}"))?;
+    let connector = tokio_rustls::TlsConnector::from(config);
     let server: rustls_pki_types::ServerName<'static> = server_name
         .to_string()
         .try_into()

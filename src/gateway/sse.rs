@@ -49,7 +49,20 @@ pub fn forward_response_stream(
     public_model: String,
 ) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     let (sender, receiver) = mpsc::channel::<Result<Bytes, Infallible>>(32);
+    let passthrough =
+        source_model.is_empty() || public_model.is_empty() || source_model == public_model;
     tokio::spawn(async move {
+        if passthrough {
+            while let Some(chunk) = source.next().await {
+                let Ok(chunk) = chunk else {
+                    return;
+                };
+                if !chunk.is_empty() && sender.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
+            }
+            return;
+        }
         let mut buffer = String::new();
         while let Some(chunk) = source.next().await {
             let chunk = match chunk {
@@ -63,10 +76,16 @@ pub fn forward_response_stream(
             };
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             let mut output = String::new();
-            while let Some((frame, rest)) = take_frame(&buffer) {
-                buffer = rest;
-                let renamed = rename_stream_model(frame.as_bytes(), &source_model, &public_model);
+            let mut consumed = 0usize;
+            while let Some(length) = frame_length(&buffer[consumed..]) {
+                let end = consumed + length;
+                let frame = &buffer.as_bytes()[consumed..end];
+                let renamed = rename_stream_model(frame, &source_model, &public_model);
                 output.push_str(&String::from_utf8_lossy(&renamed));
+                consumed = end;
+            }
+            if consumed > 0 {
+                let _ = buffer.drain(..consumed);
             }
             if !output.is_empty() && sender.send(Ok(Bytes::from(output))).await.is_err() {
                 return;
@@ -101,6 +120,17 @@ fn accumulate(acc: &mut ResumeAccumulator, event: &BridgeStreamEvent) {
     }
 }
 
+async fn send_pending(
+    encoder: &mut BridgeStreamEncoder,
+    sender: &mpsc::Sender<Result<Bytes, Infallible>>,
+) -> bool {
+    let output = encoder.take_output();
+    if output.is_empty() {
+        return true;
+    }
+    sender.send(Ok(Bytes::from(output))).await.is_ok()
+}
+
 async fn run_stream(
     mut source: ByteStream,
     options: StreamOptions,
@@ -110,10 +140,10 @@ async fn run_stream(
         from,
         to,
         model,
-        source_model,
         renames,
         resumer,
         max_resumes,
+        ..
     } = options;
     let mut parser = BridgeStreamParser::new(from);
     let mut encoder = BridgeStreamEncoder::new(to, &model, &renames);
@@ -144,11 +174,13 @@ async fn run_stream(
                 break;
             }
             let mut frames_done = false;
-            while let Some((frame, rest)) = take_frame(&buffer) {
-                buffer = rest;
-                let frame = rename_stream_model(frame.as_bytes(), &source_model, &model);
-                let frame = String::from_utf8_lossy(&frame);
-                for (name, data) in split_sse_frames(&frame) {
+            let mut fatal = false;
+            let mut consumed = 0usize;
+            while let Some(length) = frame_length(&buffer[consumed..]) {
+                let end = consumed + length;
+                let frame = &buffer[consumed..end];
+                consumed = end;
+                for (name, data) in split_sse_frames(frame) {
                     let events = match parser.parse(&name, &data) {
                         Ok(events) => events,
                         Err(_) => {
@@ -159,14 +191,12 @@ async fn run_stream(
                                 ..Default::default()
                             };
                             let _ = encoder.emit(&error);
-                            let output = encoder.take_output();
-                            if !output.is_empty() {
-                                let _ = sender.send(Ok(Bytes::from(output))).await;
-                            }
-                            return;
+                            fatal = true;
+                            break;
                         }
                     };
                     for mut event in events {
+                        event.model.clear();
                         if event.kind != "text" && overlap_pending {
                             let trimmed = trim_resumed_overlap(&overlap_tail, &overlap_buffer);
                             overlap_pending = false;
@@ -174,13 +204,8 @@ async fn run_stream(
                                 let mut flushed = BridgeStreamEvent::kind("text");
                                 flushed.text = trimmed;
                                 if encoder.emit(&flushed).is_err() {
-                                    return;
-                                }
-                                let output = encoder.take_output();
-                                if !output.is_empty()
-                                    && sender.send(Ok(Bytes::from(output))).await.is_err()
-                                {
-                                    return;
+                                    fatal = true;
+                                    break;
                                 }
                             }
                         }
@@ -193,13 +218,8 @@ async fn run_stream(
                                 resumed.text = trimmed;
                                 accumulate(&mut acc, &resumed);
                                 if encoder.emit(&resumed).is_err() {
-                                    return;
-                                }
-                                let output = encoder.take_output();
-                                if !output.is_empty()
-                                    && sender.send(Ok(Bytes::from(output))).await.is_err()
-                                {
-                                    return;
+                                    fatal = true;
+                                    break;
                                 }
                             }
                             continue;
@@ -210,28 +230,32 @@ async fn run_stream(
                         }
                         accumulate(&mut acc, &event);
                         let terminal = event.kind == "done" || event.kind == "error";
-                        let emitted = encoder.emit(&event);
-                        let output = encoder.take_output();
-                        if !output.is_empty() && sender.send(Ok(Bytes::from(output))).await.is_err()
-                        {
-                            return;
-                        }
-                        if emitted.is_err() {
-                            return;
+                        if encoder.emit(&event).is_err() {
+                            fatal = true;
+                            break;
                         }
                         if terminal {
                             done = true;
                             break;
                         }
                     }
-                    if done {
+                    if fatal || done {
                         break;
                     }
                 }
-                if done {
+                if fatal || done {
                     frames_done = true;
                     break;
                 }
+            }
+            if consumed > 0 {
+                let _ = buffer.drain(..consumed);
+            }
+            if !send_pending(&mut encoder, &sender).await {
+                return;
+            }
+            if fatal {
+                return;
             }
             if done || frames_done {
                 break;
@@ -246,13 +270,13 @@ async fn run_stream(
                 let mut flushed = BridgeStreamEvent::kind("text");
                 flushed.text = trimmed;
                 if encoder.emit(&flushed).is_err() {
-                    return;
-                }
-                let output = encoder.take_output();
-                if !output.is_empty() && sender.send(Ok(Bytes::from(output))).await.is_err() {
+                    let _ = send_pending(&mut encoder, &sender).await;
                     return;
                 }
             }
+        }
+        if !send_pending(&mut encoder, &sender).await {
+            return;
         }
         if let Some(resumer) = resumer.as_ref() {
             let resumable = from == Protocol::Chat
@@ -286,24 +310,18 @@ async fn run_stream(
             ..Default::default()
         };
         let _ = encoder.emit(&error);
-        let output = encoder.take_output();
-        if !output.is_empty() {
-            let _ = sender.send(Ok(Bytes::from(output))).await;
-        }
+        let _ = send_pending(&mut encoder, &sender).await;
         return;
     }
 }
 
-fn take_frame(buffer: &str) -> Option<(String, String)> {
+fn frame_length(buffer: &str) -> Option<usize> {
     let lf = buffer.find("\n\n");
     let crlf = buffer.find("\r\n\r\n");
-    let (index, length) = match (lf, crlf) {
-        (Some(lf), Some(crlf)) if crlf < lf => (crlf, 4),
-        (Some(lf), _) => (lf, 2),
-        (None, Some(crlf)) => (crlf, 4),
-        (None, None) => return None,
-    };
-    let frame = buffer[..index + length].to_string();
-    let rest = buffer[index + length..].to_string();
-    Some((frame, rest))
+    match (lf, crlf) {
+        (Some(lf), Some(crlf)) if crlf < lf => Some(crlf + 4),
+        (Some(lf), _) => Some(lf + 2),
+        (None, Some(crlf)) => Some(crlf + 4),
+        (None, None) => None,
+    }
 }

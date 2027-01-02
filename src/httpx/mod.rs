@@ -579,7 +579,7 @@ impl Transport {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(32);
         let keep_alive = self.options.keep_alive && reusable && !framing_until_eof(&framing);
         let pool = self.idle.clone();
         let idle_timeout = self.options.idle_timeout;
@@ -587,7 +587,7 @@ impl Transport {
         let decode = !encoding.is_empty() && encoding != "identity";
 
         if decode {
-            let (raw_tx, raw_rx) = mpsc::channel::<Result<Bytes>>(8);
+            let (raw_tx, raw_rx) = mpsc::channel::<Result<Bytes>>(32);
             let raw_key = key.clone();
             tokio::spawn(async move {
                 let reusable = read_body(
@@ -604,7 +604,7 @@ impl Transport {
                 let _ = reusable;
             });
             let stream = StreamReader::new(ReceiverStream::new(raw_rx));
-            let buffered = BufReader::new(stream);
+            let buffered = BufReader::with_capacity(64 * 1024, stream);
             tokio::spawn(async move {
                 let result = decode_body(encoding, buffered, &tx).await;
                 if let Err(error) = result {
@@ -727,53 +727,46 @@ async fn read_body(
     let result = match framing {
         Framing::Empty => Ok(()),
         Framing::Length(mut remaining) => {
-            let mut buffer = vec![0u8; 16 * 1024];
             let mut okay = Ok(());
             while remaining > 0 {
-                let want = remaining.min(buffer.len());
-                match reader.read(&mut buffer[..want]).await {
-                    Ok(0) => {
-                        okay = Err(anyhow!("unexpected end of response body"));
-                        break;
-                    }
-                    Ok(read) => {
-                        remaining -= read;
-                        if tx
-                            .send(Ok(Bytes::copy_from_slice(&buffer[..read])))
-                            .await
-                            .is_err()
-                        {
-                            okay = Err(anyhow!("response body dropped"));
-                            break;
-                        }
-                    }
+                let available = match reader.fill_buf().await {
+                    Ok(available) => available,
                     Err(error) => {
                         okay = Err(error.into());
                         break;
                     }
+                };
+                if available.is_empty() {
+                    okay = Err(anyhow!("unexpected end of response body"));
+                    break;
+                }
+                let take = available.len().min(remaining);
+                let chunk = Bytes::copy_from_slice(&available[..take]);
+                reader.consume(take);
+                remaining -= take;
+                if tx.send(Ok(chunk)).await.is_err() {
+                    okay = Err(anyhow!("response body dropped"));
+                    break;
                 }
             }
             okay
         }
         Framing::Chunked => read_chunked(&mut reader, tx).await,
-        Framing::UntilEof => {
-            let mut buffer = vec![0u8; 16 * 1024];
-            loop {
-                match reader.read(&mut buffer).await {
-                    Ok(0) => break Ok(()),
-                    Ok(read) => {
-                        if tx
-                            .send(Ok(Bytes::copy_from_slice(&buffer[..read])))
-                            .await
-                            .is_err()
-                        {
-                            break Err(anyhow!("response body dropped"));
-                        }
-                    }
-                    Err(error) => break Err(error.into()),
-                }
+        Framing::UntilEof => loop {
+            let available = match reader.fill_buf().await {
+                Ok(available) => available,
+                Err(error) => break Err(error.into()),
+            };
+            if available.is_empty() {
+                break Ok(());
             }
-        }
+            let take = available.len();
+            let chunk = Bytes::copy_from_slice(available);
+            reader.consume(take);
+            if tx.send(Ok(chunk)).await.is_err() {
+                break Err(anyhow!("response body dropped"));
+            }
+        },
     };
     if result.is_ok() && keep_alive {
         let stream = reader.into_inner();
@@ -796,8 +789,10 @@ async fn read_chunked(
     reader: &mut BufReader<BoxStream>,
     tx: &mpsc::Sender<Result<Bytes>>,
 ) -> Result<()> {
+    let mut line = Vec::with_capacity(64);
+    let mut trailer = Vec::with_capacity(64);
     loop {
-        let mut line = Vec::new();
+        line.clear();
         let read = reader.read_until(b'\n', &mut line).await?;
         if read == 0 {
             bail!("unexpected end of chunked body");
@@ -813,7 +808,7 @@ async fn read_chunked(
             .map_err(|_| anyhow!("invalid chunk size {size_text:?}"))?;
         if size == 0 {
             loop {
-                let mut trailer = Vec::new();
+                trailer.clear();
                 let read = reader.read_until(b'\n', &mut trailer).await?;
                 if read == 0 || trailer == b"\r\n" || trailer == b"\n" {
                     break;
@@ -822,19 +817,16 @@ async fn read_chunked(
             return Ok(());
         }
         let mut remaining = size;
-        let mut buffer = vec![0u8; 16 * 1024];
         while remaining > 0 {
-            let want = remaining.min(buffer.len());
-            let read = reader.read(&mut buffer[..want]).await?;
-            if read == 0 {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
                 bail!("unexpected end of chunk");
             }
-            remaining -= read;
-            if tx
-                .send(Ok(Bytes::copy_from_slice(&buffer[..read])))
-                .await
-                .is_err()
-            {
+            let take = available.len().min(remaining);
+            let chunk = Bytes::copy_from_slice(&available[..take]);
+            reader.consume(take);
+            remaining -= take;
+            if tx.send(Ok(chunk)).await.is_err() {
                 bail!("response body dropped");
             }
         }

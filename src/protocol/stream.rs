@@ -3,7 +3,7 @@
 use crate::identity;
 use crate::jsonutil::{self, JMap};
 use crate::protocol::bridge::{
-    as_prefix, merge_usage, slice_at, string_at, string_of, BridgeBlock, BridgeResponse, Usage,
+    as_prefix, merge_usage, string_at, string_of, BridgeBlock, BridgeResponse, Usage,
 };
 use crate::protocol::response::{
     anthropic_stop, anthropic_usage, canonical_responses_incomplete, chat_stop,
@@ -14,7 +14,9 @@ use crate::protocol::tools::ToolRenames;
 use crate::protocol::Protocol;
 use anyhow::{bail, Result};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 pub const MAX_SSE_FRAME_BYTES: usize = 16 << 20;
 
@@ -87,6 +89,7 @@ impl BridgeStreamParser {
 
     fn parse_chat_event(&mut self, event_name: &str, value: &Value) -> Vec<BridgeStreamEvent> {
         let mut events = Vec::with_capacity(4);
+        let object = value.as_object();
         if event_name == "error" {
             return vec![BridgeStreamEvent {
                 kind: "error".into(),
@@ -95,7 +98,7 @@ impl BridgeStreamParser {
                 ..Default::default()
             }];
         }
-        if let Some(raw_error) = value.as_object().and_then(|map| map.get("error")) {
+        if let Some(raw_error) = object.and_then(|map| map.get("error")) {
             if !raw_error.is_null() {
                 return vec![BridgeStreamEvent {
                     kind: "error".into(),
@@ -117,8 +120,7 @@ impl BridgeStreamParser {
                 });
             }
         }
-        if let Some(usage_map) = value
-            .as_object()
+        if let Some(usage_map) = object
             .and_then(|map| map.get("usage"))
             .and_then(Value::as_object)
         {
@@ -130,97 +132,112 @@ impl BridgeStreamParser {
                 });
             }
         }
-        for raw in slice_at(value, &["choices"]) {
-            let delta = raw
-                .as_object()
-                .and_then(|map| map.get("delta"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let mut reasoning = string_of(&delta, "reasoning_content");
-            if reasoning.is_empty() {
-                reasoning = string_of(&delta, "reasoning");
-            }
+        let Some(choices) = object
+            .and_then(|map| map.get("choices"))
+            .and_then(Value::as_array)
+        else {
+            return events;
+        };
+        for raw in choices {
+            let delta = raw.as_object().and_then(|map| map.get("delta"));
+            let delta_map = delta.and_then(Value::as_object);
+            let reasoning = delta_map
+                .and_then(|map| map.get("reasoning_content"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .or_else(|| {
+                    delta_map
+                        .and_then(|map| map.get("reasoning"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or_default();
             if !reasoning.is_empty() {
                 events.push(BridgeStreamEvent {
                     kind: "reasoning".into(),
-                    text: reasoning,
+                    text: reasoning.to_string(),
                     ..Default::default()
                 });
             }
-            let text = string_of(&delta, "content");
+            let text = delta_map
+                .and_then(|map| map.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if !text.is_empty() {
                 events.push(BridgeStreamEvent {
                     kind: "text".into(),
-                    text,
+                    text: text.to_string(),
                     ..Default::default()
                 });
             }
-            for raw_call in slice_at(&delta, &["tool_calls"]) {
-                let key = raw_call
-                    .as_object()
-                    .and_then(|map| map.get("index"))
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| string_of(&raw_call, "id"));
-                let function = raw_call
-                    .as_object()
-                    .and_then(|map| map.get("function"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                if !self.tools.contains_key(&key) {
-                    self.tools.insert(key.clone(), false);
-                    self.tool_order.push(key.clone());
-                }
-                let id = string_of(&raw_call, "id");
-                if !id.is_empty() {
-                    self.tool_ids.insert(key.clone(), id);
-                }
-                let name = string_of(&function, "name");
-                if !name.is_empty() {
-                    let merged = merge_tool_name(
-                        self.tool_names
-                            .get(&key)
-                            .map(String::as_str)
-                            .unwrap_or_default(),
-                        &name,
-                    );
-                    self.tool_names.insert(key.clone(), merged);
-                }
-                let arguments = string_of(&function, "arguments");
-                if !arguments.is_empty() {
-                    if !self.tools.get(&key).copied().unwrap_or(false)
-                        && !self
+            if let Some(calls) = delta_map
+                .and_then(|map| map.get("tool_calls"))
+                .and_then(Value::as_array)
+            {
+                for raw_call in calls {
+                    let key = raw_call
+                        .as_object()
+                        .and_then(|map| map.get("index"))
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| string_of(raw_call, "id"));
+                    let function = raw_call.as_object().and_then(|map| map.get("function"));
+                    if !self.tools.contains_key(&key) {
+                        self.tools.insert(key.clone(), false);
+                        self.tool_order.push(key.clone());
+                    }
+                    let id = str_of(raw_call, "id");
+                    if !id.is_empty() {
+                        self.tool_ids.insert(key.clone(), id.to_string());
+                    }
+                    let name = function
+                        .map(|function| str_of(function, "name"))
+                        .unwrap_or_default();
+                    if !name.is_empty() {
+                        let merged = merge_tool_name(
+                            self.tool_names
+                                .get(&key)
+                                .map(String::as_str)
+                                .unwrap_or_default(),
+                            name,
+                        );
+                        self.tool_names.insert(key.clone(), merged);
+                    }
+                    let arguments = function
+                        .map(|function| str_of(function, "arguments"))
+                        .unwrap_or_default();
+                    if !arguments.is_empty() {
+                        let has_name = self
                             .tool_names
                             .get(&key)
-                            .cloned()
-                            .unwrap_or_default()
-                            .is_empty()
-                    {
-                        self.tools.insert(key.clone(), true);
+                            .map(|name| !name.is_empty())
+                            .unwrap_or(false);
+                        if !self.tools.get(&key).copied().unwrap_or(false) && has_name {
+                            self.tools.insert(key.clone(), true);
+                            events.push(BridgeStreamEvent {
+                                kind: "tool_start".into(),
+                                tool_key: key.clone(),
+                                tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
+                                tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
+                                ..Default::default()
+                            });
+                        }
                         events.push(BridgeStreamEvent {
-                            kind: "tool_start".into(),
+                            kind: "tool_delta".into(),
                             tool_key: key.clone(),
                             tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
                             tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
+                            text: arguments.to_string(),
                             ..Default::default()
                         });
                     }
-                    events.push(BridgeStreamEvent {
-                        kind: "tool_delta".into(),
-                        tool_key: key.clone(),
-                        tool_id: self.tool_ids.get(&key).cloned().unwrap_or_default(),
-                        tool_name: self.tool_names.get(&key).cloned().unwrap_or_default(),
-                        text: arguments,
-                        ..Default::default()
-                    });
                 }
             }
-            let stop = string_of(&raw, "finish_reason");
+            let stop = string_of(raw, "finish_reason");
             if !stop.is_empty() {
                 if is_stream_error_finish(&stop) {
                     events.push(BridgeStreamEvent {
                         kind: "error".into(),
                         error: jsonutil::first_string(&[
-                            string_at(&raw, &["error", "message"]),
+                            string_at(raw, &["error", "message"]),
                             "upstream Chat stream failed".into(),
                         ]),
                         error_type: "upstream_error".into(),
@@ -229,14 +246,12 @@ impl BridgeStreamParser {
                     continue;
                 }
                 for key in self.tool_order.clone() {
-                    if !self.tools.get(&key).copied().unwrap_or(false)
-                        && !self
-                            .tool_names
-                            .get(&key)
-                            .cloned()
-                            .unwrap_or_default()
-                            .is_empty()
-                    {
+                    let has_name = self
+                        .tool_names
+                        .get(&key)
+                        .map(|name| !name.is_empty())
+                        .unwrap_or(false);
+                    if !self.tools.get(&key).copied().unwrap_or(false) && has_name {
                         self.tools.insert(key.clone(), true);
                         events.push(BridgeStreamEvent {
                             kind: "tool_start".into(),
@@ -262,21 +277,21 @@ impl BridgeStreamParser {
         event_name: &str,
         value: &Value,
     ) -> Result<Vec<BridgeStreamEvent>> {
-        let mut type_name = string_of(value, "type");
+        let mut type_name = str_of(value, "type");
         if type_name.is_empty() {
-            type_name = event_name.to_string();
+            type_name = event_name;
         }
-        match type_name.as_str() {
+        match type_name {
             "message_start" => {
+                let null = Value::Null;
                 let message = value
                     .as_object()
                     .and_then(|map| map.get("message"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                    .unwrap_or(&null);
                 let mut events = vec![BridgeStreamEvent {
                     kind: "start".into(),
-                    response_id: string_of(&message, "id"),
-                    model: string_of(&message, "model"),
+                    response_id: string_of(message, "id"),
+                    model: string_of(message, "model"),
                     ..Default::default()
                 }];
                 if let Some(usage_map) = message
@@ -295,20 +310,20 @@ impl BridgeStreamParser {
                 Ok(events)
             }
             "content_block_start" => {
+                let null = Value::Null;
                 let block = value
                     .as_object()
                     .and_then(|map| map.get("content_block"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                    .unwrap_or(&null);
                 let key = value
                     .as_object()
                     .and_then(|map| map.get("index"))
                     .map(|value| value.to_string())
                     .unwrap_or_default();
-                match string_of(&block, "type").as_str() {
+                match str_of(block, "type") {
                     "thinking" => {
                         let mut events = Vec::new();
-                        let thinking = string_of(&block, "thinking");
+                        let thinking = string_of(block, "thinking");
                         if !thinking.is_empty() {
                             events.push(BridgeStreamEvent {
                                 kind: "reasoning".into(),
@@ -316,7 +331,7 @@ impl BridgeStreamParser {
                                 ..Default::default()
                             });
                         }
-                        let signature = string_of(&block, "signature");
+                        let signature = string_of(block, "signature");
                         if !signature.is_empty() {
                             events.push(BridgeStreamEvent {
                                 kind: "reasoning_signature".into(),
@@ -328,7 +343,7 @@ impl BridgeStreamParser {
                     }
                     "redacted_thinking" => Ok(vec![BridgeStreamEvent {
                         kind: "reasoning".into(),
-                        encrypted: string_of(&block, "data"),
+                        encrypted: string_of(block, "data"),
                         ..Default::default()
                     }]),
                     "tool_use" => {
@@ -336,13 +351,13 @@ impl BridgeStreamParser {
                         Ok(vec![BridgeStreamEvent {
                             kind: "tool_start".into(),
                             tool_key: key,
-                            tool_id: string_of(&block, "id"),
-                            tool_name: string_of(&block, "name"),
+                            tool_id: string_of(block, "id"),
+                            tool_name: string_of(block, "name"),
                             ..Default::default()
                         }])
                     }
                     "text" => {
-                        let text = string_of(&block, "text");
+                        let text = string_of(block, "text");
                         if !text.is_empty() {
                             Ok(vec![BridgeStreamEvent {
                                 kind: "text".into(),
@@ -357,36 +372,36 @@ impl BridgeStreamParser {
                 }
             }
             "content_block_delta" => {
+                let null = Value::Null;
                 let delta = value
                     .as_object()
                     .and_then(|map| map.get("delta"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                    .unwrap_or(&null);
                 let key = value
                     .as_object()
                     .and_then(|map| map.get("index"))
                     .map(|value| value.to_string())
                     .unwrap_or_default();
-                Ok(match string_of(&delta, "type").as_str() {
+                Ok(match str_of(delta, "type") {
                     "thinking_delta" => vec![BridgeStreamEvent {
                         kind: "reasoning".into(),
-                        text: string_of(&delta, "thinking"),
+                        text: string_of(delta, "thinking"),
                         ..Default::default()
                     }],
                     "signature_delta" => vec![BridgeStreamEvent {
                         kind: "reasoning_signature".into(),
-                        signature: string_of(&delta, "signature"),
+                        signature: string_of(delta, "signature"),
                         ..Default::default()
                     }],
                     "text_delta" => vec![BridgeStreamEvent {
                         kind: "text".into(),
-                        text: string_of(&delta, "text"),
+                        text: string_of(delta, "text"),
                         ..Default::default()
                     }],
                     "input_json_delta" => vec![BridgeStreamEvent {
                         kind: "tool_delta".into(),
                         tool_key: key,
-                        text: string_of(&delta, "partial_json"),
+                        text: string_of(delta, "partial_json"),
                         ..Default::default()
                     }],
                     _ => Vec::new(),
@@ -444,11 +459,11 @@ impl BridgeStreamParser {
     }
 
     fn parse_responses(&mut self, event_name: &str, value: &Value) -> Vec<BridgeStreamEvent> {
-        let mut type_name = string_of(value, "type");
+        let mut type_name = str_of(value, "type");
         if type_name.is_empty() {
-            type_name = event_name.to_string();
+            type_name = event_name;
         }
-        match type_name.as_str() {
+        match type_name {
             "error" => vec![BridgeStreamEvent {
                 kind: "error".into(),
                 error: stream_error_message(value, "upstream Responses stream error"),
@@ -456,15 +471,15 @@ impl BridgeStreamParser {
                 ..Default::default()
             }],
             "response.created" => {
-                let response = value
-                    .as_object()
-                    .and_then(|map| map.get("response"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                let response = value.as_object().and_then(|map| map.get("response"));
                 vec![BridgeStreamEvent {
                     kind: "start".into(),
-                    response_id: string_of(&response, "id"),
-                    model: string_of(&response, "model"),
+                    response_id: response
+                        .map(|response| string_of(response, "id"))
+                        .unwrap_or_default(),
+                    model: response
+                        .map(|response| string_of(response, "model"))
+                        .unwrap_or_default(),
                     ..Default::default()
                 }]
             }
@@ -483,24 +498,19 @@ impl BridgeStreamParser {
                 }]
             }
             "response.output_item.added" => {
+                let null = Value::Null;
                 let item = value
                     .as_object()
                     .and_then(|map| map.get("item"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                if string_of(&item, "type") == "function_call" {
-                    let key = response_tool_key(value, Some(&item));
-                    self.remember_tool(
-                        &key,
-                        &string_of(&item, "call_id"),
-                        &string_of(&item, "name"),
-                    );
+                    .unwrap_or(&null);
+                if str_of(item, "type") == "function_call" {
+                    let key = response_tool_key(value, Some(item));
+                    self.remember_tool(&key, str_of(item, "call_id"), str_of(item, "name"));
                     if !self
                         .tool_names
                         .get(&key)
-                        .cloned()
-                        .unwrap_or_default()
-                        .is_empty()
+                        .map(|name| !name.is_empty())
+                        .unwrap_or(false)
                     {
                         self.tools.insert(key.clone(), true);
                         return vec![BridgeStreamEvent {
@@ -542,17 +552,17 @@ impl BridgeStreamParser {
                 Vec::new()
             }
             "response.output_item.done" => {
+                let null = Value::Null;
                 let item = value
                     .as_object()
                     .and_then(|map| map.get("item"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                if string_of(&item, "type") == "reasoning" {
-                    let key = response_tool_key(value, Some(&item));
+                    .unwrap_or(&null);
+                if str_of(item, "type") == "reasoning" {
+                    let key = response_tool_key(value, Some(item));
                     if self.response_reasoning.get(&key).copied().unwrap_or(false) {
                         return Vec::new();
                     }
-                    let blocks = crate::protocol::content::decode_responses_reasoning(&item);
+                    let blocks = crate::protocol::content::decode_responses_reasoning(item);
                     if let Some(block) = blocks.first() {
                         return vec![BridgeStreamEvent {
                             kind: "reasoning".into(),
@@ -563,13 +573,9 @@ impl BridgeStreamParser {
                     }
                     return Vec::new();
                 }
-                if string_of(&item, "type") == "function_call" {
-                    let key = response_tool_key(value, Some(&item));
-                    self.remember_tool(
-                        &key,
-                        &string_of(&item, "call_id"),
-                        &string_of(&item, "name"),
-                    );
+                if str_of(item, "type") == "function_call" {
+                    let key = response_tool_key(value, Some(item));
+                    self.remember_tool(&key, str_of(item, "call_id"), str_of(item, "name"));
                     let mut events = Vec::new();
                     if !self.tools.get(&key).copied().unwrap_or(false) {
                         self.tools.insert(key.clone(), true);
@@ -582,7 +588,7 @@ impl BridgeStreamParser {
                         });
                     }
                     if !self.response_args.get(&key).copied().unwrap_or(false) {
-                        let arguments = string_of(&item, "arguments");
+                        let arguments = string_of(item, "arguments");
                         if !arguments.is_empty() {
                             events.push(BridgeStreamEvent {
                                 kind: "tool_delta".into(),
@@ -597,18 +603,18 @@ impl BridgeStreamParser {
                 Vec::new()
             }
             "response.completed" | "response.incomplete" | "response.failed" | "response.done" => {
+                let null = Value::Null;
                 let response = value
                     .as_object()
                     .and_then(|map| map.get("response"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                    .unwrap_or(&null);
                 let usage_map = response
                     .as_object()
                     .and_then(|map| map.get("usage"))
                     .and_then(Value::as_object);
-                if type_name == "response.failed" || string_of(&response, "status") == "failed" {
+                if type_name == "response.failed" || str_of(response, "status") == "failed" {
                     let message = jsonutil::first_string(&[
-                        string_at(&response, &["error", "message"]),
+                        string_at(response, &["error", "message"]),
                         string_at(value, &["error", "message"]),
                         "upstream Responses request failed".into(),
                     ]);
@@ -626,7 +632,7 @@ impl BridgeStreamParser {
                         kind: "error".into(),
                         error: message,
                         error_type: jsonutil::first_string(&[
-                            string_at(&response, &["error", "code"]),
+                            string_at(response, &["error", "code"]),
                             "upstream_error".into(),
                         ]),
                         ..Default::default()
@@ -635,11 +641,11 @@ impl BridgeStreamParser {
                 }
                 let stop = if type_name == "response.incomplete" {
                     canonical_responses_incomplete(&string_at(
-                        &response,
+                        response,
                         &["incomplete_details", "reason"],
                     ))
                 } else {
-                    self.responses_completed_stop(&response)
+                    self.responses_completed_stop(response)
                 };
                 let mut events = Vec::new();
                 if let Some(usage) = usage_map {
@@ -664,8 +670,15 @@ impl BridgeStreamParser {
     }
 
     fn responses_completed_stop(&self, response: &Value) -> String {
-        for raw in slice_at(response, &["output"]) {
-            if string_of(&raw, "type") == "function_call" {
+        if let Some(items) = response
+            .as_object()
+            .and_then(|map| map.get("output"))
+            .and_then(Value::as_array)
+        {
+            if items
+                .iter()
+                .any(|raw| str_of(raw, "type") == "function_call")
+            {
                 return "tool_calls".into();
             }
         }
@@ -687,6 +700,14 @@ impl BridgeStreamParser {
             self.tool_names.insert(key.to_string(), name.to_string());
         }
     }
+}
+
+fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
+    value
+        .as_object()
+        .and_then(|map| map.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 fn merge_tool_name(current: &str, fragment: &str) -> String {
@@ -767,6 +788,7 @@ pub struct BridgeStreamTool {
     pub emitted_arguments: usize,
     pub custom: bool,
     pub deferred: bool,
+    pub blocked: bool,
 }
 
 pub struct BridgeStreamEncoder {
@@ -874,16 +896,20 @@ impl BridgeStreamEncoder {
         }
         match event.kind.as_str() {
             "reasoning" => {
+                if event.encrypted.is_empty() {
+                    if event.text.is_empty() {
+                        return Ok(());
+                    }
+                    self.reasoning.push_str(&event.text);
+                    return self.emit_reasoning(&event.text);
+                }
                 let mut text = event.text.clone();
-                if !event.encrypted.is_empty() {
-                    self.reasoning_encrypted = event.encrypted.clone();
-                    if self.target != Protocol::Responses && text.is_empty() {
-                        text =
-                            crate::protocol::bridge::ANTHROPIC_REDACTED_THINKING_PLACEHOLDER.into();
-                    }
-                    if self.target == Protocol::Responses && text.is_empty() {
-                        return self.start_reasoning();
-                    }
+                self.reasoning_encrypted = event.encrypted.clone();
+                if self.target != Protocol::Responses && text.is_empty() {
+                    text = crate::protocol::bridge::ANTHROPIC_REDACTED_THINKING_PLACEHOLDER.into();
+                }
+                if self.target == Protocol::Responses && text.is_empty() {
+                    return self.start_reasoning();
                 }
                 if text.is_empty() {
                     return Ok(());
@@ -905,47 +931,46 @@ impl BridgeStreamEncoder {
                 self.text.push_str(&event.text);
                 self.emit_text(&event.text)
             }
-            "tool_start" => {
+            "tool_start" | "tool_delta" => {
                 let key = self.tool_key(&event.tool_key);
-                let resolved = self.resolved_tool_name(&event.tool_name);
-                if let Some(tool) = self.tools.get_mut(&key) {
-                    if !event.tool_id.is_empty() {
+                self.ensure_tool(key.as_ref());
+                let needs_resolve = !event.tool_name.is_empty()
+                    && self
+                        .tools
+                        .get(key.as_ref())
+                        .map(|tool| tool.wire_name != event.tool_name)
+                        .unwrap_or(true);
+                let resolved = if needs_resolve {
+                    Some(self.renames.resolve(&event.tool_name).0)
+                } else {
+                    None
+                };
+                let blocked = {
+                    let Some(tool) = self.tools.get_mut(key.as_ref()) else {
+                        return Ok(());
+                    };
+                    if !event.tool_id.is_empty() && tool.id != event.tool_id {
                         tool.id = event.tool_id.clone();
                     }
-                    if !event.tool_name.is_empty() {
-                        tool.wire_name = event.tool_name.clone();
-                        tool.name = resolved.clone();
-                    }
-                }
-                self.ensure_tool(&key);
-                if let Some(tool) = self.tools.get_mut(&key) {
-                    if !event.tool_id.is_empty() {
-                        tool.id = event.tool_id.clone();
-                    }
-                    if !event.tool_name.is_empty() {
+                    if let Some(resolved) = resolved {
                         tool.wire_name = event.tool_name.clone();
                         tool.name = resolved;
                     }
-                }
-                self.start_tool(&key)?;
-                self.emit_pending_tool_arguments(&key)
-            }
-            "tool_delta" => {
-                let key = self.tool_key(&event.tool_key);
-                let resolved = self.resolved_tool_name(&event.tool_name);
-                self.ensure_tool(&key);
-                if let Some(tool) = self.tools.get_mut(&key) {
-                    if !event.tool_id.is_empty() {
-                        tool.id = event.tool_id.clone();
+                    if self.renames.is_blocked_official(&tool.wire_name)
+                        || self.renames.is_blocked_official(&tool.name)
+                    {
+                        tool.blocked = true;
                     }
-                    if !event.tool_name.is_empty() {
-                        tool.wire_name = event.tool_name.clone();
-                        tool.name = resolved;
+                    if event.kind == "tool_delta" && !tool.blocked {
+                        tool.arguments.push_str(&event.text);
                     }
-                    tool.arguments.push_str(&event.text);
+                    tool.blocked
+                };
+                if blocked {
+                    return Ok(());
                 }
-                self.start_tool(&key)?;
-                self.emit_pending_tool_arguments(&key)
+                self.start_tool(key.as_ref())?;
+                self.emit_pending_tool_arguments(key.as_ref())
             }
             "usage" => {
                 if let Some(usage) = &event.usage {
@@ -979,19 +1004,11 @@ impl BridgeStreamEncoder {
         }
     }
 
-    fn tool_key(&self, key: &str) -> String {
+    fn tool_key<'a>(&self, key: &'a str) -> Cow<'a, str> {
         if key.is_empty() {
-            format!("tool-{}", self.order.len())
+            Cow::Owned(format!("tool-{}", self.order.len()))
         } else {
-            key.to_string()
-        }
-    }
-
-    fn resolved_tool_name(&self, name: &str) -> String {
-        if name.is_empty() {
-            String::new()
-        } else {
-            self.renames.resolve(name).0
+            Cow::Borrowed(key)
         }
     }
 
@@ -1017,7 +1034,7 @@ impl BridgeStreamEncoder {
         self.order.iter().any(|key| {
             self.tools
                 .get(key)
-                .map(|tool| tool.started)
+                .map(|tool| tool.started && !tool.blocked)
                 .unwrap_or(false)
         })
     }
@@ -1075,11 +1092,19 @@ impl BridgeStreamEncoder {
         }
         match self.target {
             Protocol::Chat => {
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"content\":{}}}",
-                    serde_json::to_string(delta).unwrap_or_else(|_| "\"\"".into())
-                ));
-                self.chat_chunk(&data, Value::Null);
+                push_sse_prefix(&mut self.out, "");
+                self.out.push_str("{\"choices\":[{\"delta\":{\"content\":");
+                write_json_string(&mut self.out, delta);
+                self.out
+                    .push_str("},\"finish_reason\":null,\"index\":0}],\"created\":");
+                let created = self.created;
+                write_i64(&mut self.out, created);
+                self.out.push_str(",\"id\":");
+                write_prefixed_json_string(&mut self.out, "chatcmpl", &self.id);
+                self.out.push_str(",\"model\":");
+                write_json_string(&mut self.out, &self.model);
+                self.out
+                    .push_str(",\"object\":\"chat.completion.chunk\"}\n\n");
             }
             Protocol::Anthropic => {
                 if !self.text_open {
@@ -1092,12 +1117,13 @@ impl BridgeStreamEncoder {
                     ));
                     self.sse("content_block_start", &data.to_string());
                 }
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}",
-                    self.text_index,
-                    serde_json::to_string(delta).unwrap_or_else(|_| "\"\"".into())
-                ));
-                self.sse("content_block_delta", &data.to_string());
+                let index = self.text_index;
+                push_sse_prefix(&mut self.out, "content_block_delta");
+                self.out.push_str("{\"delta\":{\"text\":");
+                write_json_string(&mut self.out, delta);
+                self.out.push_str(",\"type\":\"text_delta\"},\"index\":");
+                write_i64(&mut self.out, index as i64);
+                self.out.push_str(",\"type\":\"content_block_delta\"}\n\n");
             }
             Protocol::Responses => {
                 if !self.text_open {
@@ -1129,13 +1155,18 @@ impl BridgeStreamEncoder {
                     self.sse("response.content_part.added", &data.to_string());
                 }
                 let seq = self.next_sequence();
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"response.output_text.delta\",\"delta\":{},\"item_id\":{},\"output_index\":{},\"content_index\":0,\"sequence_number\":{seq}}}",
-                    serde_json::to_string(delta).unwrap_or_else(|_| "\"\"".into()),
-                    serde_json::to_string(&self.text_item_id).unwrap_or_else(|_| "\"\"".into()),
-                    self.text_output
-                ));
-                self.sse("response.output_text.delta", &data.to_string());
+                let output_index = self.text_output;
+                push_sse_prefix(&mut self.out, "response.output_text.delta");
+                self.out.push_str("{\"content_index\":0,\"delta\":");
+                write_json_string(&mut self.out, delta);
+                self.out.push_str(",\"item_id\":");
+                write_json_string(&mut self.out, &self.text_item_id);
+                self.out.push_str(",\"output_index\":");
+                write_i64(&mut self.out, output_index as i64);
+                self.out.push_str(",\"sequence_number\":");
+                write_i64(&mut self.out, seq);
+                self.out
+                    .push_str(",\"type\":\"response.output_text.delta\"}\n\n");
             }
             Protocol::SystemOne => {}
         }
@@ -1146,29 +1177,46 @@ impl BridgeStreamEncoder {
         self.start_reasoning()?;
         match self.target {
             Protocol::Chat => {
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"reasoning_content\":{}}}",
-                    serde_json::to_string(delta).unwrap_or_else(|_| "\"\"".into())
-                ));
-                self.chat_chunk(&data, Value::Null);
+                push_sse_prefix(&mut self.out, "");
+                self.out
+                    .push_str("{\"choices\":[{\"delta\":{\"reasoning_content\":");
+                write_json_string(&mut self.out, delta);
+                self.out
+                    .push_str("},\"finish_reason\":null,\"index\":0}],\"created\":");
+                let created = self.created;
+                write_i64(&mut self.out, created);
+                self.out.push_str(",\"id\":");
+                write_prefixed_json_string(&mut self.out, "chatcmpl", &self.id);
+                self.out.push_str(",\"model\":");
+                write_json_string(&mut self.out, &self.model);
+                self.out
+                    .push_str(",\"object\":\"chat.completion.chunk\"}\n\n");
             }
             Protocol::Anthropic => {
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":{}}}}}",
-                    self.reasoning_index,
-                    serde_json::to_string(delta).unwrap_or_else(|_| "\"\"".into())
-                ));
-                self.sse("content_block_delta", &data.to_string());
+                let index = self.reasoning_index;
+                push_sse_prefix(&mut self.out, "content_block_delta");
+                self.out.push_str("{\"delta\":{\"thinking\":");
+                write_json_string(&mut self.out, delta);
+                self.out
+                    .push_str(",\"type\":\"thinking_delta\"},\"index\":");
+                write_i64(&mut self.out, index as i64);
+                self.out.push_str(",\"type\":\"content_block_delta\"}\n\n");
             }
             Protocol::Responses => {
                 let seq = self.next_sequence();
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":{},\"item_id\":{},\"output_index\":{},\"summary_index\":0,\"sequence_number\":{seq}}}",
-                    serde_json::to_string(delta).unwrap_or_else(|_| "\"\"".into()),
-                    serde_json::to_string(&self.reasoning_item_id).unwrap_or_else(|_| "\"\"".into()),
-                    self.reasoning_output
-                ));
-                self.sse("response.reasoning_summary_text.delta", &data.to_string());
+                let output_index = self.reasoning_output;
+                push_sse_prefix(&mut self.out, "response.reasoning_summary_text.delta");
+                self.out.push_str("{\"delta\":");
+                write_json_string(&mut self.out, delta);
+                self.out.push_str(",\"item_id\":");
+                write_json_string(&mut self.out, &self.reasoning_item_id);
+                self.out.push_str(",\"output_index\":");
+                write_i64(&mut self.out, output_index as i64);
+                self.out.push_str(",\"sequence_number\":");
+                write_i64(&mut self.out, seq);
+                self.out.push_str(
+                    ",\"summary_index\":0,\"type\":\"response.reasoning_summary_text.delta\"}\n\n",
+                );
             }
             Protocol::SystemOne => {}
         }
@@ -1179,19 +1227,30 @@ impl BridgeStreamEncoder {
         self.start_reasoning()?;
         match self.target {
             Protocol::Chat => {
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"reasoning_signature\":{}}}",
-                    serde_json::to_string(signature).unwrap_or_else(|_| "\"\"".into())
-                ));
-                self.chat_chunk(&data, Value::Null);
+                push_sse_prefix(&mut self.out, "");
+                self.out
+                    .push_str("{\"choices\":[{\"delta\":{\"reasoning_signature\":");
+                write_json_string(&mut self.out, signature);
+                self.out
+                    .push_str("},\"finish_reason\":null,\"index\":0}],\"created\":");
+                let created = self.created;
+                write_i64(&mut self.out, created);
+                self.out.push_str(",\"id\":");
+                write_prefixed_json_string(&mut self.out, "chatcmpl", &self.id);
+                self.out.push_str(",\"model\":");
+                write_json_string(&mut self.out, &self.model);
+                self.out
+                    .push_str(",\"object\":\"chat.completion.chunk\"}\n\n");
             }
             Protocol::Anthropic => {
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"signature_delta\",\"signature\":{}}}}}",
-                    self.reasoning_index,
-                    serde_json::to_string(signature).unwrap_or_else(|_| "\"\"".into())
-                ));
-                self.sse("content_block_delta", &data.to_string());
+                let index = self.reasoning_index;
+                push_sse_prefix(&mut self.out, "content_block_delta");
+                self.out.push_str("{\"delta\":{\"signature\":");
+                write_json_string(&mut self.out, signature);
+                self.out
+                    .push_str(",\"type\":\"signature_delta\"},\"index\":");
+                write_i64(&mut self.out, index as i64);
+                self.out.push_str(",\"type\":\"content_block_delta\"}\n\n");
             }
             _ => {}
         }
@@ -1305,12 +1364,17 @@ impl BridgeStreamEncoder {
     }
 
     fn start_tool(&mut self, key: &str) -> Result<()> {
+        let ready = self
+            .tools
+            .get(key)
+            .map(|tool| !tool.blocked && !tool.started && !tool.name.is_empty())
+            .unwrap_or(false);
+        if !ready {
+            return Ok(());
+        }
         let Some(tool) = self.tools.get(key).cloned() else {
             return Ok(());
         };
-        if tool.started || tool.name.is_empty() {
-            return Ok(());
-        }
         if self.target == Protocol::Responses || self.target == Protocol::Anthropic {
             self.finish_reasoning()?;
         }
@@ -1324,10 +1388,22 @@ impl BridgeStreamEncoder {
         }
         let custom = self.renames.is_custom(&tool.wire_name);
         let deferred = custom || self.renames.argument_transform(&tool.wire_name).is_some();
+        let chat_index = self
+            .tools
+            .values()
+            .filter(|entry| entry.started && !entry.blocked)
+            .count();
+        let mut tool = tool;
+        if self.target == Protocol::Chat {
+            tool.index = chat_index;
+        }
         if let Some(stored) = self.tools.get_mut(key) {
             stored.started = true;
             stored.custom = custom;
             stored.deferred = deferred;
+            if self.target == Protocol::Chat {
+                stored.index = chat_index;
+            }
         }
         match self.target {
             Protocol::Chat => {
@@ -1393,48 +1469,86 @@ impl BridgeStreamEncoder {
     }
 
     fn emit_pending_tool_arguments(&mut self, key: &str) -> Result<()> {
-        let Some(tool) = self.tools.get(key).cloned() else {
+        let (start, end, target, custom, index, item_id, anthropic_index) = {
+            let Some(tool) = self.tools.get(key) else {
+                return Ok(());
+            };
+            if !tool.started
+                || tool.blocked
+                || tool.deferred
+                || tool.emitted_arguments >= tool.arguments.len()
+            {
+                return Ok(());
+            }
+            (
+                tool.emitted_arguments,
+                tool.arguments.len(),
+                self.target,
+                tool.custom,
+                tool.index,
+                tool.item_id.clone(),
+                tool.anthropic_index,
+            )
+        };
+        if let Some(stored) = self.tools.get_mut(key) {
+            stored.emitted_arguments = end;
+        }
+        let seq = if target == Protocol::Responses && !custom {
+            self.next_sequence()
+        } else {
+            0
+        };
+        let Some(tool) = self.tools.get(key) else {
             return Ok(());
         };
-        if !tool.started || tool.deferred || tool.emitted_arguments >= tool.arguments.len() {
-            return Ok(());
-        }
-        let delta = tool.arguments[tool.emitted_arguments..].to_string();
-        if let Some(stored) = self.tools.get_mut(key) {
-            stored.emitted_arguments = tool.arguments.len();
-        }
+        let delta = &tool.arguments[start..end];
         if delta.is_empty() {
             return Ok(());
         }
-        match self.target {
+        match target {
             Protocol::Chat => {
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"tool_calls\":[{{\"index\":{},\"function\":{{\"arguments\":{}}}}}]}}",
-                    tool.index,
-                    serde_json::to_string(&delta).unwrap_or_else(|_| "\"\"".into())
-                ));
-                self.chat_chunk(&data, Value::Null);
+                push_sse_prefix(&mut self.out, "");
+                self.out.push_str(
+                    "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":",
+                );
+                write_json_string(&mut self.out, delta);
+                self.out.push_str("},\"index\":");
+                write_i64(&mut self.out, index as i64);
+                self.out
+                    .push_str("}]},\"finish_reason\":null,\"index\":0}],\"created\":");
+                let created = self.created;
+                write_i64(&mut self.out, created);
+                self.out.push_str(",\"id\":");
+                write_prefixed_json_string(&mut self.out, "chatcmpl", &self.id);
+                self.out.push_str(",\"model\":");
+                write_json_string(&mut self.out, &self.model);
+                self.out
+                    .push_str(",\"object\":\"chat.completion.chunk\"}\n\n");
             }
             Protocol::Responses => {
-                if tool.custom {
+                if custom {
                     return Ok(());
                 }
-                let seq = self.next_sequence();
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"response.function_call_arguments.delta\",\"delta\":{},\"item_id\":{},\"output_index\":{},\"sequence_number\":{seq}}}",
-                    serde_json::to_string(&delta).unwrap_or_else(|_| "\"\"".into()),
-                    serde_json::to_string(&tool.item_id).unwrap_or_else(|_| "\"\"".into()),
-                    tool.index
-                ));
-                self.sse("response.function_call_arguments.delta", &data.to_string());
+                push_sse_prefix(&mut self.out, "response.function_call_arguments.delta");
+                self.out.push_str("{\"delta\":");
+                write_json_string(&mut self.out, delta);
+                self.out.push_str(",\"item_id\":");
+                write_json_string(&mut self.out, &item_id);
+                self.out.push_str(",\"output_index\":");
+                write_i64(&mut self.out, index as i64);
+                self.out.push_str(",\"sequence_number\":");
+                write_i64(&mut self.out, seq);
+                self.out
+                    .push_str(",\"type\":\"response.function_call_arguments.delta\"}\n\n");
             }
             Protocol::Anthropic => {
-                let data = jsonutil::parse_json_or_string(&format!(
-                    "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}",
-                    tool.anthropic_index,
-                    serde_json::to_string(&delta).unwrap_or_else(|_| "\"\"".into())
-                ));
-                self.sse("content_block_delta", &data.to_string());
+                push_sse_prefix(&mut self.out, "content_block_delta");
+                self.out.push_str("{\"delta\":{\"partial_json\":");
+                write_json_string(&mut self.out, delta);
+                self.out
+                    .push_str(",\"type\":\"input_json_delta\"},\"index\":");
+                write_i64(&mut self.out, anthropic_index as i64);
+                self.out.push_str(",\"type\":\"content_block_delta\"}\n\n");
             }
             Protocol::SystemOne => {}
         }
@@ -1445,7 +1559,7 @@ impl BridgeStreamEncoder {
         let Some(tool) = self.tools.get(key).cloned() else {
             return Ok(());
         };
-        if !tool.started || !tool.deferred {
+        if tool.blocked || !tool.started || !tool.deferred {
             return Ok(());
         }
         let mut arguments = tool.arguments.clone();
@@ -1553,6 +1667,9 @@ impl BridgeStreamEncoder {
                 }
                 for key in &self.order {
                     if let Some(tool) = self.tools.get(key) {
+                        if tool.blocked {
+                            continue;
+                        }
                         response.tools.push(BridgeBlock {
                             kind: "tool_call".into(),
                             id: tool.id.clone(),
@@ -1613,6 +1730,14 @@ impl BridgeStreamEncoder {
             self.sse("response.output_item.done", &data.to_string());
         }
         for key in self.order.clone() {
+            if self
+                .tools
+                .get(&key)
+                .map(|tool| tool.blocked)
+                .unwrap_or(true)
+            {
+                continue;
+            }
             self.start_tool(&key)?;
             let Some(tool) = self.tools.get(&key).cloned() else {
                 continue;
@@ -1777,22 +1902,108 @@ impl BridgeStreamEncoder {
     }
 }
 
+fn push_sse_prefix(out: &mut String, event_name: &str) {
+    if !event_name.is_empty() {
+        out.push_str("event: ");
+        out.push_str(event_name);
+        out.push('\n');
+    }
+    out.push_str("data: ");
+}
+
+fn write_json_escaped(out: &mut String, value: &str) {
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escape = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            byte if byte < 0x20 => "",
+            _ => continue,
+        };
+        if index > start {
+            out.push_str(&value[start..index]);
+        }
+        if escape.is_empty() {
+            let _ = write!(out, "\\u{:04x}", byte);
+        } else {
+            out.push_str(escape);
+        }
+        start = index + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&value[start..]);
+    }
+}
+
+fn write_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    write_json_escaped(out, value);
+    out.push('"');
+}
+
+fn write_i64(out: &mut String, value: i64) {
+    let _ = write!(out, "{value}");
+}
+
+fn stripped_id(id: &str) -> &str {
+    let mut current = id;
+    for prefix in ["chatcmpl_", "resp_", "msg_"] {
+        if let Some(rest) = current.strip_prefix(prefix) {
+            current = rest;
+        }
+    }
+    current
+}
+
+fn write_prefixed_json_string(out: &mut String, prefix: &str, id: &str) {
+    if id.starts_with(prefix) && id.as_bytes().get(prefix.len()) == Some(&b'_') {
+        write_json_string(out, id);
+        return;
+    }
+    out.push('"');
+    out.push_str(prefix);
+    out.push('_');
+    write_json_escaped(out, stripped_id(id));
+    out.push('"');
+}
+
 /// Splits a complete SSE payload into `(event, data)` frames.
 pub fn split_sse_frames(input: &str) -> Vec<(String, String)> {
     let mut frames = Vec::new();
-    for block in input.replace("\r\n", "\n").split("\n\n") {
-        let mut event = String::new();
-        let mut data_lines: Vec<String> = Vec::new();
-        for line in block.lines() {
-            if let Some(rest) = line.strip_prefix("event:") {
-                event = rest.trim().to_string();
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.trim_start().to_string());
+    let mut event = String::new();
+    let mut data = String::new();
+    let mut has_data = false;
+    for raw_line in input.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if has_data {
+                frames.push((std::mem::take(&mut event), std::mem::take(&mut data)));
+                has_data = false;
+            } else {
+                event.clear();
+                data.clear();
             }
+            continue;
         }
-        if !data_lines.is_empty() {
-            frames.push((event, data_lines.join("\n")));
+        if let Some(rest) = line.strip_prefix("event:") {
+            event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let rest = rest.trim_start();
+            if has_data {
+                data.push('\n');
+            }
+            data.push_str(rest);
+            has_data = true;
         }
+    }
+    if has_data {
+        frames.push((event, data));
     }
     frames
 }

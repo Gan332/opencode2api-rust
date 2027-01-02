@@ -22,6 +22,7 @@ pub struct ToolRenames {
     by_case: BTreeMap<String, String>,
     by_shape: BTreeMap<String, String>,
     native: BTreeMap<String, String>,
+    blocked_official: BTreeSet<String>,
     transforms: BTreeMap<String, ArgumentTransform>,
 }
 
@@ -44,7 +45,28 @@ impl ToolRenames {
     }
 
     pub fn noop(&self) -> bool {
-        self.to_wire.is_empty() && self.custom.is_empty() && self.native.is_empty()
+        self.to_wire.is_empty()
+            && self.custom.is_empty()
+            && self.native.is_empty()
+            && self.blocked_official.is_empty()
+    }
+
+    pub fn mark_blocked_official(&mut self, name: &str) {
+        if !name.is_empty() {
+            self.blocked_official.insert(name.to_string());
+        }
+    }
+
+    pub fn is_blocked_official(&self, name: &str) -> bool {
+        if name.is_empty() || self.blocked_official.is_empty() {
+            return false;
+        }
+        if self.blocked_official.contains(name) {
+            return true;
+        }
+        self.blocked_official
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name))
     }
 
     pub fn count(&self) -> usize {

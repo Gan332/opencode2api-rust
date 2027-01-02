@@ -5,7 +5,8 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const ENDPOINT_DEAD_TTL: Duration = Duration::from_secs(10 * 60);
@@ -14,6 +15,7 @@ pub const MAX_GOOD_ENDPOINTS: usize = 4;
 pub const PROBE_CANDIDATES: usize = 10;
 pub const PROBE_ATTEMPTS_PER_BLOCK: usize = 2;
 pub const DNS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+pub const HOST_IPV6_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Default, Serialize, Deserialize)]
 struct EndpointState {
@@ -36,6 +38,8 @@ static STATE_FILE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 #[allow(clippy::type_complexity)]
 static DNS_CACHE: Lazy<Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static HOST_IPV6: Lazy<Mutex<Option<(bool, Instant)>>> = Lazy::new(|| Mutex::new(None));
+static PROBE_ROTATION: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_state_file(path: &str) {
     let path = path.trim();
@@ -82,9 +86,6 @@ fn load_memory() {
         }
         memory.good.push(endpoint);
     }
-    if memory.good.is_empty() {
-        return;
-    }
     for (block, until) in state.dead {
         if memory.dead.len() >= MAX_DEAD_ENDPOINT_BLOCKS {
             break;
@@ -102,7 +103,6 @@ fn load_memory() {
     if let Some(first) = memory.good.first() {
         memory.last_good = endpoint_block(first);
     }
-    let _ = now;
 }
 
 fn persist_locked(memory: &Memory) {
@@ -275,10 +275,42 @@ pub fn order_endpoints_by_memory(endpoints: Vec<String>) -> Vec<String> {
             alive.push(endpoint.clone());
         }
     }
+    let rotation = PROBE_ROTATION.fetch_add(1, Ordering::Relaxed);
     let mut result = known;
     result.extend(preferred);
-    result.extend(interleave_by_block(alive));
-    result.extend(interleave_by_block(unreachable));
+    result.extend(interleave_by_block(rotate_within_blocks(alive, rotation)));
+    result.extend(interleave_by_block(rotate_within_blocks(
+        unreachable,
+        rotation,
+    )));
+    result
+}
+
+fn rotate_within_blocks(endpoints: Vec<String>, offset: usize) -> Vec<String> {
+    if endpoints.len() < 2 || offset == 0 {
+        return endpoints;
+    }
+    let mut order = Vec::new();
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for endpoint in endpoints {
+        let block = endpoint_block(&endpoint);
+        if !groups.contains_key(&block) {
+            order.push(block.clone());
+        }
+        groups.entry(block).or_default().push(endpoint);
+    }
+    for group in groups.values_mut() {
+        if group.len() > 1 {
+            let shift = offset % group.len();
+            group.rotate_left(shift);
+        }
+    }
+    let mut result = Vec::new();
+    for block in order {
+        if let Some(group) = groups.remove(&block) {
+            result.extend(group);
+        }
+    }
     result
 }
 
@@ -375,7 +407,8 @@ pub fn normalize_endpoint(endpoint: &str) -> Result<String> {
         format!("{endpoint}:2408")
     };
     if let Ok(addr) = with_port.parse::<SocketAddr>() {
-        return Ok(addr.to_string());
+        let port = if addr.port() == 0 { 2408 } else { addr.port() };
+        return Ok(SocketAddr::new(addr.ip(), port).to_string());
     }
     if let Some(rest) = with_port.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
@@ -478,11 +511,36 @@ async fn lookup_host(host: &str) -> Result<Vec<IpAddr>> {
 }
 
 pub fn host_has_ipv6() -> bool {
-    let Ok(socket) = std::net::UdpSocket::bind("[::]:0") else {
+    {
+        let cache = HOST_IPV6.lock();
+        if let Some((value, expires)) = *cache {
+            if expires > Instant::now() {
+                return value;
+            }
+        }
+    }
+    let detected = detect_host_ipv6();
+    *HOST_IPV6.lock() = Some((detected, Instant::now() + HOST_IPV6_CACHE_TTL));
+    detected
+}
+
+fn detect_host_ipv6() -> bool {
+    let Ok(socket) = UdpSocket::bind("[::]:0") else {
         return false;
     };
-    let _ = socket;
-    true
+    socket.connect("[2606:4700:d0::a29f:c001]:2408").is_ok()
+}
+
+pub fn socket_routable(address: SocketAddr) -> bool {
+    let bind = if address.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let Ok(socket) = UdpSocket::bind(bind) else {
+        return false;
+    };
+    socket.connect(address).is_ok()
 }
 
 pub fn random_source(prefix: &str) -> Result<Ipv6Addr> {

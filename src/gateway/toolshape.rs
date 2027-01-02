@@ -1517,8 +1517,11 @@ pub fn rename_and_complete_tools(
     let lane_official = official_set;
     sanitize_tool_history(payload, protocol, &declared, &renames, lane_official);
     rewrite_tool_references(payload, protocol, &renames);
-    if !renames.empty() {
-        let unbound = unbound_official_tools(&renames, v1, &native_declared);
+    let unbound = unbound_official_tools(&renames, v1, &native_declared);
+    for name in &unbound {
+        renames.mark_blocked_official(name);
+    }
+    if !declared_names.is_empty() && !unbound.is_empty() {
         inject_tool_failure_context(payload, protocol, &unbound);
     }
     Some(renames)
@@ -2220,5 +2223,265 @@ mod tests {
             reply.get("content").and_then(Value::as_str),
             Some("Tool shell not found")
         );
+    }
+
+    fn read_client_shape() -> (Value, ToolRenames) {
+        shape(json!([{
+            "type": "function",
+            "name": "Read",
+            "description": "Read a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }
+        }]))
+    }
+
+    #[test]
+    fn unbound_official_tools_are_marked_blocked() {
+        let (_payload, renames) = read_client_shape();
+        assert_eq!(renames.official("read").as_deref(), Some("Read"));
+        assert!(!renames.is_blocked_official("read"));
+        assert!(renames.is_blocked_official("webfetch"));
+        assert!(renames.is_blocked_official("WebFetch"));
+        assert!(renames.is_blocked_official("edit"));
+    }
+
+    #[test]
+    fn chat_response_drops_unbound_official_calls() {
+        let (_payload, renames) = read_client_shape();
+        let body = serde_json::to_vec(&json!({
+            "id": "chatcmpl_1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_web",
+                            "type": "function",
+                            "function": {"name": "webfetch", "arguments": "{}"}
+                        },
+                        {
+                            "id": "call_read",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": "{\"path\":\"a\"}"}
+                        },
+                        {
+                            "id": "call_edit",
+                            "type": "function",
+                            "function": {"name": "edit", "arguments": "{}"}
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .expect("chat body");
+        let filtered =
+            crate::protocol::response::rename_response_tool(&body, Protocol::Chat, &renames);
+        let value: Value = serde_json::from_slice(&filtered).expect("filtered json");
+        let calls = value["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("tool calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"].as_str(), Some("call_read"));
+        assert_eq!(calls[0]["function"]["name"].as_str(), Some("Read"));
+        assert_eq!(
+            value["choices"][0]["finish_reason"].as_str(),
+            Some("tool_calls")
+        );
+
+        let only_blocked = serde_json::to_vec(&json!({
+            "id": "chatcmpl_2",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_web",
+                        "type": "function",
+                        "function": {"name": "webfetch", "arguments": "{}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .expect("blocked chat body");
+        let filtered = crate::protocol::response::rename_response_tool(
+            &only_blocked,
+            Protocol::Chat,
+            &renames,
+        );
+        let value: Value = serde_json::from_slice(&filtered).expect("filtered json");
+        assert!(value["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(value["choices"][0]["finish_reason"].as_str(), Some("stop"));
+    }
+
+    #[test]
+    fn anthropic_and_responses_drop_unbound_official_calls() {
+        let (_payload, renames) = read_client_shape();
+        let anthropic = serde_json::to_vec(&json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "test-model",
+            "content": [
+                {"type": "text", "text": "hello"},
+                {"type": "tool_use", "id": "toolu_web", "name": "webfetch", "input": {}},
+                {"type": "tool_use", "id": "toolu_read", "name": "read", "input": {"path": "a"}}
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": null,
+            "usage": {}
+        }))
+        .expect("anthropic body");
+        let filtered = crate::protocol::response::rename_response_tool(
+            &anthropic,
+            Protocol::Anthropic,
+            &renames,
+        );
+        let value: Value = serde_json::from_slice(&filtered).expect("filtered anthropic");
+        let content = value["content"].as_array().expect("content");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["name"].as_str(), Some("Read"));
+        assert_eq!(value["stop_reason"].as_str(), Some("tool_use"));
+
+        let only_blocked = serde_json::to_vec(&json!({
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "test-model",
+            "content": [{"type": "tool_use", "id": "toolu_web", "name": "webfetch", "input": {}}],
+            "stop_reason": "tool_use",
+            "stop_sequence": null,
+            "usage": {}
+        }))
+        .expect("blocked anthropic body");
+        let filtered = crate::protocol::response::rename_response_tool(
+            &only_blocked,
+            Protocol::Anthropic,
+            &renames,
+        );
+        let value: Value = serde_json::from_slice(&filtered).expect("filtered anthropic");
+        assert!(value["content"].as_array().expect("content").is_empty());
+        assert_eq!(value["stop_reason"].as_str(), Some("end_turn"));
+
+        let responses = serde_json::to_vec(&json!({
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "fc_web",
+                    "type": "function_call",
+                    "call_id": "call_web",
+                    "name": "webfetch",
+                    "arguments": "{}"
+                },
+                {
+                    "id": "fc_read",
+                    "type": "function_call",
+                    "call_id": "call_read",
+                    "name": "read",
+                    "arguments": "{\"path\":\"a\"}"
+                }
+            ]
+        }))
+        .expect("responses body");
+        let filtered = crate::protocol::response::rename_response_tool(
+            &responses,
+            Protocol::Responses,
+            &renames,
+        );
+        let value: Value = serde_json::from_slice(&filtered).expect("filtered responses");
+        let output = value["output"].as_array().expect("output");
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["name"].as_str(), Some("Read"));
+    }
+
+    #[test]
+    fn cross_protocol_response_drops_unbound_official_calls() {
+        let (_payload, renames) = read_client_shape();
+        let chat = serde_json::to_vec(&json!({
+            "id": "chatcmpl_1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "hello",
+                    "tool_calls": [{
+                        "id": "call_web",
+                        "type": "function",
+                        "function": {"name": "webfetch", "arguments": "{}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .expect("chat body");
+        let converted = crate::protocol::response::convert_response(
+            Protocol::Chat,
+            Protocol::Anthropic,
+            &chat,
+            &renames,
+        )
+        .expect("converted anthropic");
+        let value: Value = serde_json::from_slice(&converted).expect("converted json");
+        assert_eq!(value["stop_reason"].as_str(), Some("end_turn"));
+        let content = value["content"].as_array().expect("content");
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"].as_str(), Some("text"));
+    }
+
+    #[test]
+    fn streaming_drops_blocked_official_tool_calls() {
+        let (_payload, renames) = read_client_shape();
+        let stream = concat!(
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"webfetch\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (output, _usage, _reported) = crate::protocol::stream::transcode_buffer(
+            stream.as_bytes(),
+            Protocol::Chat,
+            Protocol::Chat,
+            "test-model",
+            &renames,
+        )
+        .expect("transcoded stream");
+        assert!(!output.contains("webfetch"));
+        assert!(output.contains("\"name\":\"Read\""));
+        assert!(output.contains("\"finish_reason\":\"tool_calls\""));
+
+        let only_blocked = concat!(
+            "data: {\"id\":\"chatcmpl_2\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"webfetch\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl_2\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (output, _usage, _reported) = crate::protocol::stream::transcode_buffer(
+            only_blocked.as_bytes(),
+            Protocol::Chat,
+            Protocol::Responses,
+            "test-model",
+            &renames,
+        )
+        .expect("transcoded responses stream");
+        assert!(!output.contains("webfetch"));
+        assert!(!output.contains("function_call"));
+        assert!(output.contains("response.completed"));
     }
 }

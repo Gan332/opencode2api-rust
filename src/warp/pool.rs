@@ -65,6 +65,7 @@ fn load_devices(path: &str) -> Vec<CachedRegistration> {
             && !entry.registration.private_key.is_empty()
             && entry.saved_at.map(|saved| saved >= cutoff).unwrap_or(true)
     });
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.saved_at));
     entries.truncate(DEVICE_CACHE_LIMIT);
     entries
 }
@@ -83,8 +84,8 @@ fn trim_devices(devices: &mut Vec<CachedRegistration>) {
     let cutoff = OffsetDateTime::now_utc()
         - time::Duration::seconds(DEVICE_CACHE_TTL.as_secs().min(i64::MAX as u64) as i64);
     devices.retain(|entry| entry.saved_at.map(|saved| saved >= cutoff).unwrap_or(false));
+    devices.sort_by_key(|entry| std::cmp::Reverse(entry.saved_at));
     if devices.len() > DEVICE_CACHE_LIMIT {
-        devices.sort_by_key(|left| std::cmp::Reverse(left.saved_at));
         devices.truncate(DEVICE_CACHE_LIMIT);
     }
 }
@@ -374,17 +375,22 @@ impl Pool {
         if self.inner.lock().closed {
             return Err(anyhow!("WARP pool is closed"));
         }
-        let _registration_permit = self
-            .registration_slots
-            .acquire()
-            .await
-            .map_err(|_| anyhow!("WARP pool is closed"))?;
         let mut last_error: Option<anyhow::Error> = None;
         for _ in 0..4 {
             if self.inner.lock().closed {
                 return Err(anyhow!("WARP pool is closed"));
             }
-            let registration = self.registrar.register().await?;
+            let registration = {
+                let _registration_permit = self
+                    .registration_slots
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow!("WARP pool is closed"))?;
+                if self.inner.lock().closed {
+                    return Err(anyhow!("WARP pool is closed"));
+                }
+                self.registrar.register().await?
+            };
             let source = if self.options.source_ipv6.is_empty() {
                 None
             } else {
@@ -412,8 +418,10 @@ impl Pool {
 
     pub async fn acquire(self: &Arc<Self>) -> Result<Lease> {
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let mut acquired: Option<Arc<Exit>> = None;
-            let notified;
             let need_refill;
             {
                 let mut inner = self.inner.lock();
@@ -432,11 +440,9 @@ impl Pool {
                     }
                 }
                 if acquired.is_some() {
-                    notified = None;
                     need_refill = false;
                 } else {
                     inner.waiting += 1;
-                    notified = Some(self.notify.notified());
                     need_refill = inner.active.len() < self.desired_locked(&inner);
                 }
             }
@@ -447,10 +453,8 @@ impl Pool {
             if need_refill {
                 self.start_refill();
             }
-            if let Some(notified) = notified {
-                let _guard = WaitGuard { pool: self };
-                let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
-            }
+            let _guard = WaitGuard { pool: self };
+            let _ = tokio::time::timeout(Duration::from_secs(1), notified.as_mut()).await;
         }
     }
 

@@ -3,7 +3,7 @@
 use super::endpoint::{
     block_rounds, endpoint_block_dead, endpoint_socket, forget_block, host_has_ipv6,
     order_endpoints_by_memory, prefer_ipv6_endpoints, remember_endpoint, resolve_endpoints,
-    with_remembered_endpoints, PROBE_ATTEMPTS_PER_BLOCK,
+    socket_routable, with_remembered_endpoints, PROBE_ATTEMPTS_PER_BLOCK,
 };
 use super::registrar::{parse_v4, parse_v6, uapi_key, Registration};
 use super::tunnel::{probe_trace, Tunnel};
@@ -271,27 +271,56 @@ async fn probe_pass(
 ) -> std::result::Result<IpAddr, ProbeError> {
     use std::collections::HashMap;
     let mut stats: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut pending = block_rounds(
-        endpoints,
-        endpoint_block_dead,
-        skip_dead,
-        PROBE_ATTEMPTS_PER_BLOCK,
-    );
+    let rounds = if skip_dead {
+        PROBE_ATTEMPTS_PER_BLOCK
+    } else {
+        usize::MAX
+    };
+    let mut pending = block_rounds(endpoints, endpoint_block_dead, skip_dead, rounds);
     let mut last_error = String::new();
     let mut attempted = 0usize;
     for endpoint in endpoints {
         let block = super::endpoint::endpoint_block(endpoint);
-        let stat = stats.entry(block.clone()).or_insert((0, 0));
-        stat.1 += 1;
         if skip_dead && endpoint_block_dead(&block) {
             continue;
         }
+        if !pending.contains_key(&block) {
+            continue;
+        }
+        let stat = stats.entry(block.clone()).or_insert((0, 0));
         let Some(address) = endpoint_socket(endpoint) else {
             stat.0 += 1;
+            stat.1 += 1;
+            if let Some(left) = pending.get_mut(&block) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    pending.remove(&block);
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
             continue;
         };
+        if !socket_routable(address) {
+            last_error = format!("no route to WARP endpoint {endpoint}");
+            stat.0 += 1;
+            stat.1 += 1;
+            if let Some(left) = pending.get_mut(&block) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    pending.remove(&block);
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            continue;
+        }
         tunnel.set_endpoint(address);
         attempted += 1;
+        stat.1 += 1;
+        let mut egress = None;
         for (host, server_name, expect_v4) in probe_targets(stack) {
             let target = format!("{host}:443");
             let Ok(target) = target.parse::<SocketAddr>() else {
@@ -306,12 +335,16 @@ async fn probe_pass(
                             format!("WARP trace reported the wrong address family: {address}");
                         continue;
                     }
-                    remember_endpoint(endpoint);
-                    return Ok(address);
+                    egress = Some(address);
+                    break;
                 }
                 Ok(Err(error)) => last_error = error.to_string(),
                 Err(_) => last_error = "WARP probe timed out".to_string(),
             }
+        }
+        if let Some(address) = egress {
+            remember_endpoint(endpoint);
+            return Ok(address);
         }
         stat.0 += 1;
         if let Some(left) = pending.get_mut(&block) {
@@ -319,9 +352,9 @@ async fn probe_pass(
             if *left == 0 {
                 pending.remove(&block);
             }
-            if pending.is_empty() {
-                break;
-            }
+        }
+        if pending.is_empty() {
+            break;
         }
     }
     if attempted == 0 {

@@ -67,7 +67,6 @@ pub fn build_bun_transport_with_dialer(
         max_idle_per_host: cfg.performance.max_idle_conns_per_host.max(1) as usize,
         keep_alive: true,
         bun: true,
-        ..Default::default()
     })
 }
 

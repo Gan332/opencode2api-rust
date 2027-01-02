@@ -1555,6 +1555,9 @@ async fn attempt(
         renames.mark_custom(&name);
     }
     let v1 = upstream::is_v1_upstream(&target.base_url);
+    if !v1 {
+        let _ = crate::httpx::refresh_v2_client_version().await;
+    }
     let body = if is_system_one {
         if stripped_environment || target.model != target.public_model {
             serde_json::to_vec(&prepared)?

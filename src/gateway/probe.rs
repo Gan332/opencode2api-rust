@@ -267,6 +267,9 @@ async fn probe_attempt(
     };
     let mut attempt_ids = ids.clone();
     attempt_ids.request = identity::random_id("req", 16);
+    if !v1 {
+        let _ = crate::httpx::refresh_v2_client_version().await;
+    }
     let prepared = match upstream::prepare(&target, &attempt_ids, &body) {
         Ok(prepared) => prepared,
         Err(_) => {

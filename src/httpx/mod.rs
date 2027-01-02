@@ -33,8 +33,106 @@ pub const V1_CHAT_SDK: &str = "4.0.23";
 pub const V1_RESPONSES_SDK: &str = "4.0.40";
 pub const V1_ANTHROPIC_SDK: &str = "4.0.46";
 
+const V2_VERSION_URL: &str = "https://opencode.ai/update/api/latest/cli/npm";
+const V2_VERSION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+struct V2VersionState {
+    version: String,
+    checked: Option<Instant>,
+}
+
+static V2_VERSION: once_cell::sync::Lazy<parking_lot::RwLock<V2VersionState>> =
+    once_cell::sync::Lazy::new(|| {
+        parking_lot::RwLock::new(V2VersionState {
+            version: V2_CLIENT_VERSION.to_string(),
+            checked: None,
+        })
+    });
+
+fn parse_v2_version(value: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = value.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse = |part: &str, max_len: usize| -> Option<u32> {
+        if part.is_empty()
+            || part.len() > max_len
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        part.parse().ok()
+    };
+    Some((parse(major, 4)?, parse(minor, 4)?, parse(patch, 6)?))
+}
+
+fn v2_version_at_least(candidate: &str, baseline: &str) -> bool {
+    let Some(candidate) = parse_v2_version(candidate) else {
+        return false;
+    };
+    let Some(baseline) = parse_v2_version(baseline) else {
+        return false;
+    };
+    candidate >= baseline
+}
+
+pub fn v2_client_version() -> String {
+    V2_VERSION.read().version.clone()
+}
+
+async fn fetch_v2_latest_version(url: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let payload = client
+        .get(url)
+        .send()
+        .await
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    let candidate = payload.get("version")?.as_str()?.trim();
+    if v2_version_at_least(candidate, V2_CLIENT_VERSION) {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+pub async fn refresh_v2_client_version() -> String {
+    if cfg!(test)
+        || std::env::var("OPENCODE2API_OFFLINE_VERSION")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("1"))
+    {
+        return v2_client_version();
+    }
+    let current = {
+        let state = V2_VERSION.read();
+        if state
+            .checked
+            .is_some_and(|checked| checked.elapsed() < V2_VERSION_INTERVAL)
+        {
+            return state.version.clone();
+        }
+        state.version.clone()
+    };
+    let url = format!("{V2_VERSION_URL}?current={current}");
+    let found = fetch_v2_latest_version(&url).await.unwrap_or_default();
+    let mut state = V2_VERSION.write();
+    state.checked = Some(Instant::now());
+    if !found.is_empty() {
+        state.version = found;
+    }
+    state.version.clone()
+}
+
 pub fn v2_user_agent() -> String {
-    format!("opencode/latest/{V2_CLIENT_VERSION}/cli")
+    format!("opencode/latest/{}/cli", v2_client_version())
 }
 
 pub fn v1_user_agent() -> String {

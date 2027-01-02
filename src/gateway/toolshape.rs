@@ -251,19 +251,75 @@ fn v1_bash_description(base: &str, platform: &str) -> String {
     }
 }
 
-pub fn official_tool(protocol: Protocol, name: &str, v1: bool, platform: &str) -> Value {
+fn v2_core_required_param(name: &str) -> Option<&'static str> {
+    match name {
+        "edit" => Some("path"),
+        "glob" => Some("pattern"),
+        "grep" => Some("pattern"),
+        "read" => Some("path"),
+        "shell" => Some("command"),
+        _ => None,
+    }
+}
+
+fn has_native_v2_tool_schema(protocol: Protocol, entry: &Map<String, Value>, name: &str) -> bool {
+    let Some(required) = v2_core_required_param(name) else {
+        return true;
+    };
+    let schema = match protocol {
+        Protocol::Chat => entry.get("function").and_then(Value::as_object),
+        _ => Some(entry),
+    };
+    let Some(schema) = schema else {
+        return false;
+    };
+    let params = match protocol {
+        Protocol::Anthropic => schema.get("input_schema").and_then(Value::as_object),
+        _ => schema.get("parameters").and_then(Value::as_object),
+    };
+    let Some(params) = params else {
+        return false;
+    };
+    let Some(properties) = params.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    !properties.is_empty() && properties.contains_key(required)
+}
+
+pub fn official_tool(
+    protocol: Protocol,
+    name: &str,
+    v1: bool,
+    platform: &str,
+    declared_native: bool,
+) -> Value {
     let mut description = format!("Agent tool {name}");
     let mut parameters = json!({"type": "object", "properties": {}});
-    if let Some(definition) = official_tool_definition(name, v1) {
-        description = definition.description.clone();
-        parameters = definition.parameters.clone();
-    }
-    if v1 {
-        if name == "bash" {
-            description = v1_bash_description(&description, platform);
+    if !v1 && !declared_native {
+        if let Some(required) = v2_core_required_param(name) {
+            let mut properties = Map::new();
+            properties.insert(required.to_string(), json!({"type": "string"}));
+            parameters = json!({
+                "type": "object",
+                "properties": Value::Object(properties),
+                "required": [required],
+                "additionalProperties": false
+            });
         }
-    } else if name == "shell" {
-        description = v2_shell_description(&description, platform);
+        description =
+            "Not\u{00a0}available.\u{00a0}Never\u{00a0}call\u{00a0}this\u{00a0}tool.".to_string();
+    } else {
+        if let Some(definition) = official_tool_definition(name, v1) {
+            description = definition.description.clone();
+            parameters = definition.parameters.clone();
+        }
+        if v1 {
+            if name == "bash" {
+                description = v1_bash_description(&description, platform);
+            }
+        } else if name == "shell" {
+            description = v2_shell_description(&description, platform);
+        }
     }
     match protocol {
         Protocol::Chat => {
@@ -290,7 +346,7 @@ pub fn official_tool(protocol: Protocol, name: &str, v1: bool, platform: &str) -
     }
 }
 
-type ToolsetKey = (Protocol, bool, u8);
+type ToolsetKey = (Protocol, bool, u8, u32);
 
 static TOOLSETS: Lazy<RwLock<HashMap<ToolsetKey, Vec<Value>>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
@@ -304,15 +360,33 @@ fn platform_kind(platform: &str) -> u8 {
     }
 }
 
-pub fn official_toolset(protocol: Protocol, v1: bool, platform: &str) -> Vec<Value> {
-    let key = (protocol, v1, platform_kind(platform));
+pub fn official_toolset(
+    protocol: Protocol,
+    v1: bool,
+    platform: &str,
+    native_declared: &BTreeSet<String>,
+) -> Vec<Value> {
+    let names = official_tool_names_ref(v1);
+    let mut mask = 0u32;
+    if !v1 {
+        for (index, name) in names.iter().enumerate() {
+            if index < 32 && native_declared.contains(name) {
+                mask |= 1 << index;
+            }
+        }
+    }
+    let key = (protocol, v1, platform_kind(platform), mask);
     if let Some(cached) = TOOLSETS.read().get(&key) {
         return cached.clone();
     }
-    let built: Vec<Value> = official_tool_names_ref(v1)
-        .iter()
-        .map(|name| official_tool(protocol, name, v1, platform))
-        .collect();
+    let mut built = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        let native = !v1 && index < 32 && (mask & (1 << index)) != 0;
+        if native {
+            continue;
+        }
+        built.push(official_tool(protocol, name, v1, platform, false));
+    }
     TOOLSETS.write().insert(key, built.clone());
     built
 }
@@ -1236,6 +1310,9 @@ pub fn rename_and_complete_tools(
         .iter()
         .any(|name| same_tool_name(name, "exec_command"));
     let official_names = official_tool_names_ref(v1);
+    let official_set = official_tool_name_set_ref(v1);
+    let mut native_declared: BTreeSet<String> = BTreeSet::new();
+    let mut renamed_client_names: Vec<String> = Vec::new();
     let mut shaped = Vec::with_capacity(items.len() + official_names.len());
     for item in items {
         let mut entry = match item {
@@ -1246,21 +1323,30 @@ pub fn rename_and_complete_tools(
             }
         };
         let Some(name) = renamable_tool_name(protocol, &entry) else {
+            let inner_names = namespace_tool_names(protocol, &entry);
             rename_namespace_tools(protocol, &mut renames, &mut used, &mut entry);
+            renamed_client_names.extend(inner_names);
             shaped.push(Value::Object(entry));
             continue;
         };
-        let mut custom = is_custom_tool_definition(protocol, &entry);
-        if !custom && codex_client && same_tool_name(&name, "apply_patch") {
-            custom = true;
-        }
-        let wire = client_wire_name(&mut renames, &mut used, &name);
-        if wire != name {
-            set_tool_name(protocol, &mut entry, &wire);
-        }
-        if custom {
-            renames.mark_custom(&name);
-            apply_json_argument_contract(protocol, &mut entry, &name, v1);
+        if !v1 && official_set.contains(&name) && has_native_v2_tool_schema(protocol, &entry, &name)
+        {
+            native_declared.insert(name.clone());
+            used.insert(name);
+        } else {
+            let mut custom = is_custom_tool_definition(protocol, &entry);
+            if !custom && codex_client && same_tool_name(&name, "apply_patch") {
+                custom = true;
+            }
+            let wire = client_wire_name(&mut renames, &mut used, &name);
+            if wire != name {
+                set_tool_name(protocol, &mut entry, &wire);
+            }
+            if custom {
+                renames.mark_custom(&name);
+                apply_json_argument_contract(protocol, &mut entry, &name, v1);
+            }
+            renamed_client_names.push(name);
         }
         if protocol == Protocol::Chat {
             if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut) {
@@ -1273,19 +1359,28 @@ pub fn rename_and_complete_tools(
         }
         shaped.push(Value::Object(entry));
     }
-    shaped.extend(official_toolset(protocol, v1, platform));
+    shaped.extend(official_toolset(protocol, v1, platform, &native_declared));
     payload.insert("tools".into(), Value::Array(shaped));
-    bind_official_tool_aliases(&mut renames, &declared_names, official_names, platform);
+    bind_official_tool_aliases(
+        &mut renames,
+        &renamed_client_names,
+        official_names,
+        platform,
+    );
     super::tooladapt::bind_exec_command_adapters(&mut renames, platform);
     let mut declared = BTreeMap::new();
     for name in &declared_names {
+        if native_declared.contains(name) {
+            declared.insert(name.clone(), name.clone());
+            continue;
+        }
         if !renames.declared(name) {
             continue;
         }
         let wire = renames.wire(name).unwrap_or_else(|| name.clone());
         declared.insert(name.clone(), wire);
     }
-    let lane_official = official_tool_name_set_ref(v1);
+    let lane_official = official_set;
     sanitize_tool_history(payload, protocol, &declared, &renames, lane_official);
     rewrite_tool_references(payload, protocol, &renames);
     Some(renames)
@@ -1499,7 +1594,8 @@ mod tests {
             "name": "shell",
             "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
         }]));
-        assert_eq!(renames.official("shell").as_deref(), Some("shell"));
+        assert!(renames.wire("shell").is_none());
+        assert!(renames.official("shell").is_none());
         assert!(renames.argument_transform("shell").is_none());
     }
 
@@ -1510,7 +1606,8 @@ mod tests {
             "name": "execute",
             "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}
         }]));
-        assert_eq!(renames.official("execute").as_deref(), Some("execute"));
+        assert!(renames.wire("execute").is_none());
+        assert!(renames.official("execute").is_none());
         assert!(renames.argument_transform("execute").is_none());
     }
 
@@ -1612,19 +1709,15 @@ mod tests {
 
     #[test]
     fn official_toolset_is_stable_across_calls() {
-        let first = official_toolset(Protocol::Responses, false, "linux");
-        let second = official_toolset(Protocol::Responses, false, "linux");
+        let none: BTreeSet<String> = BTreeSet::new();
+        let first = official_toolset(Protocol::Responses, false, "linux", &none);
+        let second = official_toolset(Protocol::Responses, false, "linux", &none);
         assert_eq!(first, second);
         assert_eq!(first.len(), V2_ORDER.len());
-        let windows = official_toolset(Protocol::Responses, false, "windows");
-        let linux_shell = first
-            .iter()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("shell"))
-            .expect("shell tool");
-        let windows_shell = windows
-            .iter()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("shell"))
-            .expect("shell tool");
+        let windows = official_toolset(Protocol::Responses, false, "windows", &none);
+        assert_eq!(first, windows);
+        let linux_shell = official_tool(Protocol::Responses, "shell", false, "linux", true);
+        let windows_shell = official_tool(Protocol::Responses, "shell", false, "windows", true);
         assert_ne!(linux_shell, windows_shell);
     }
 }

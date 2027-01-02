@@ -122,6 +122,9 @@ impl StreamResumer for GatewayStreamResumer {
             Ok(Ok(egress)) => egress,
             Ok(Err(_)) | Err(_) => return Ok(None),
         };
+        if !upstream::is_v1_upstream(&self.target.base_url) {
+            let _ = crate::httpx::refresh_v2_client_version().await;
+        }
         let prepared = upstream::prepare(&self.target, &self.ids, &body)?;
         let sent = match tokio::time::timeout(
             deadline,

@@ -23,10 +23,10 @@ Use the skill tool to load a skill when a task matches its description.
 fn environment_fields(
     environment: Option<&PromptEnvironmentConfig>,
 ) -> (String, String, String, String) {
-    let mut directory = "unknown".to_string();
-    let mut workspace = "unknown".to_string();
-    let mut platform = "unknown".to_string();
-    let mut git_repo = "unknown".to_string();
+    let mut directory = "/root".to_string();
+    let mut workspace = String::new();
+    let mut platform = "linux".to_string();
+    let mut git_repo = "no".to_string();
     if let Some(environment) = environment {
         if !environment.working_directory.is_empty() {
             directory = environment.working_directory.clone();
@@ -40,6 +40,9 @@ fn environment_fields(
         if let Some(value) = environment.is_git_repo {
             git_repo = if value { "yes" } else { "no" }.to_string();
         }
+    }
+    if workspace.is_empty() {
+        workspace = directory.clone();
     }
     (directory, workspace, platform, git_repo)
 }
@@ -95,6 +98,7 @@ pub fn environment(model: &str, environment: Option<&PromptEnvironmentConfig>) -
         format!("  Is directory a git repo: {git_repo}"),
         format!("  Platform: {platform}"),
         format!("  Today's date: {today}"),
+        "  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.".to_string(),
         "</env>".to_string(),
     ]
     .join("\n")

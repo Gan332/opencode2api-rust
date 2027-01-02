@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub const CLIENT_TOOL_PREFIX: &str = "mcp_";
+pub const CLIENT_TOOL_PREFIX: &str = "fn_";
 const CLIENT_TOOL_DIGEST_LENGTH: usize = 12;
 const TOOL_WIRE_NAME_LIMIT: usize = 64;
 const TOOL_NAME_SEPARATORS: &str = "_.- \t\r\n";

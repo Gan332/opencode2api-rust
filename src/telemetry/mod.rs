@@ -17,7 +17,7 @@ use tokio::sync::broadcast;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::filter::LevelFilter;
-use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::layer::{Context as LayerContext, Layer};
 use tracing_subscriber::registry::Registry;
 use tracing_subscriber::reload;
 
@@ -1462,7 +1462,7 @@ impl<S> Layer<S> for StructuredLayer
 where
     S: Subscriber,
 {
-    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+    fn on_event(&self, event: &Event<'_>, _context: LayerContext<'_, S>) {
         let mut visitor = EventVisitor::default();
         event.record(&mut visitor);
         let message = self

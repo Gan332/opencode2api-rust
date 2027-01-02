@@ -622,9 +622,10 @@ async fn login(
 }
 
 async fn session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
-    if let Err(response) = server.require_session(&headers) {
-        return response;
-    }
+    let session = match server.require_session(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
     no_store(json_response(
         StatusCode::OK,
         &json!({
@@ -2412,10 +2413,9 @@ async fn stream_logs(
     headers: HeaderMap,
     Query(query): Query<LogsQuery>,
 ) -> Response {
-    let session = match server.require_session(&headers) {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    if let Err(response) = server.require_session(&headers) {
+        return response;
+    }
     let Some(token) = cookie_value(&headers, SESSION_COOKIE) else {
         return admin_error(
             StatusCode::UNAUTHORIZED,

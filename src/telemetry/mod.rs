@@ -1,22 +1,32 @@
 //! Request metrics, structured log fan-out and rotating log files.
 
-use crate::config::Redactor;
+use crate::config::{Config, LoggingConfig, Redactor};
 use crate::protocol::{Protocol, Usage};
+use anyhow::{anyhow, Context};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::registry::Registry;
+use tracing_subscriber::reload;
 
 pub const PLAYGROUND_SERVER_KEY: &str = "playground";
 const RECENT_LIMIT: usize = 500;
-const LOG_FILE_LIMIT: u64 = 10 << 20;
+const RECENT_REQUEST_LIMIT: usize = 10_000;
+const RECENT_ATTEMPT_LIMIT: usize = 20_000;
+const MAX_LIFETIME_SESSIONS: usize = 500;
+const LOG_FILE_LIMIT: u64 = 32 << 20;
 
 #[derive(Clone, Debug, Default)]
 pub struct RequestMeta {
@@ -297,10 +307,12 @@ struct MetricsInner {
     lifetime: MetricBucket,
     buckets: Vec<MetricBucket>,
     lifetime_usage: UsagePeriod,
+    session_seen: HashMap<String, u64>,
+    next_session_tick: u64,
     attempt_lifetime: AttemptAggregate,
     attempt_buckets: Vec<AttemptBucket>,
-    recent_requests: Vec<UpstreamRequest>,
-    recent_attempts: Vec<UpstreamAttempt>,
+    recent_requests: VecDeque<UpstreamRequest>,
+    recent_attempts: VecDeque<UpstreamAttempt>,
 }
 
 pub struct Metrics {
@@ -349,10 +361,12 @@ impl Metrics {
                 lifetime: MetricBucket::default(),
                 buckets: (0..60).map(|_| MetricBucket::default()).collect(),
                 lifetime_usage: UsagePeriod::default(),
+                session_seen: HashMap::new(),
+                next_session_tick: 0,
                 attempt_lifetime: AttemptAggregate::default(),
                 attempt_buckets: (0..60).map(|_| AttemptBucket::default()).collect(),
-                recent_requests: Vec::new(),
-                recent_attempts: Vec::new(),
+                recent_requests: VecDeque::new(),
+                recent_attempts: VecDeque::new(),
             }),
         }
     }
@@ -384,8 +398,10 @@ impl Metrics {
     }
 
     pub fn record(&self, endpoint: &str, status: u16, duration: Duration, meta: &RequestMeta) {
-        let success =
-            status < 400 && meta.outcome != "upstream_error" && meta.outcome != "stream_error";
+        let endpoint = metric_endpoint(endpoint);
+        let success = (200..400).contains(&status)
+            && meta.outcome != "upstream_error"
+            && meta.outcome != "stream_error";
         self.total.fetch_add(1, Ordering::Relaxed);
         if success {
             self.success.fetch_add(1, Ordering::Relaxed);
@@ -400,6 +416,8 @@ impl Metrics {
             lifetime,
             buckets,
             lifetime_usage,
+            session_seen,
+            next_session_tick,
             recent_requests,
             ..
         } = &mut *inner;
@@ -411,8 +429,8 @@ impl Metrics {
         record_bucket(lifetime, endpoint, status, duration, meta, success);
         record_bucket(bucket, endpoint, status, duration, meta, success);
         if !meta.tier.is_empty() {
-            record_usage(lifetime_usage, meta);
-            record_usage(&mut bucket.usage, meta);
+            record_lifetime_usage(lifetime_usage, meta, session_seen, next_session_tick);
+            record_usage_bucket(&mut bucket.usage, meta);
             if !meta.request.is_empty() && !meta.model.is_empty() {
                 let channel = if meta.channel.is_empty() {
                     "not_routed".to_string()
@@ -429,8 +447,10 @@ impl Metrics {
                 } else {
                     meta.outcome.clone()
                 };
-                recent_requests.retain(|request| request.time >= now - time::Duration::hours(1));
-                recent_requests.push(UpstreamRequest {
+                prune_front(recent_requests, now - time::Duration::hours(1), |item| {
+                    item.time
+                });
+                recent_requests.push_back(UpstreamRequest {
                     time: now,
                     request_id: meta.request.clone(),
                     session: meta.session.clone(),
@@ -447,7 +467,7 @@ impl Metrics {
                     success,
                     outcome,
                 });
-                trim(recent_requests, 10000);
+                trim_deque(recent_requests, RECENT_REQUEST_LIMIT);
             }
         }
     }
@@ -463,11 +483,10 @@ impl Metrics {
             bucket.minute = minute;
         }
         add_attempt(&mut bucket.aggregate, &attempt);
-        inner
-            .recent_attempts
-            .retain(|item| item.time >= attempt.time - time::Duration::hours(1));
-        inner.recent_attempts.push(attempt);
-        trim(&mut inner.recent_attempts, 20000);
+        let cutoff = attempt.time - time::Duration::hours(1);
+        prune_front(&mut inner.recent_attempts, cutoff, |item| item.time);
+        inner.recent_attempts.push_back(attempt);
+        trim_deque(&mut inner.recent_attempts, RECENT_ATTEMPT_LIMIT);
     }
 
     pub fn snapshot(&self) -> MonitorSnapshot {
@@ -689,7 +708,61 @@ fn finalize_usage(usage: &mut UsagePeriod) {
     };
 }
 
-fn record_usage(target: &mut UsagePeriod, meta: &RequestMeta) {
+fn metric_endpoint(path: &str) -> &'static str {
+    match path {
+        "/healthz" => "/healthz",
+        "/v1/models" => "/v1/models",
+        "/v1/chat/completions" => "/v1/chat/completions",
+        "/v1/responses" => "/v1/responses",
+        "/v1/messages" => "/v1/messages",
+        "/v1/systemone" => "/v1/systemone",
+        _ => "other",
+    }
+}
+
+fn record_usage_bucket(target: &mut UsagePeriod, meta: &RequestMeta) {
+    record_usage_common(target, meta);
+    if !meta.session.is_empty() {
+        target
+            .sessions
+            .entry(meta.session.clone())
+            .or_default()
+            .add(meta.usage);
+    }
+}
+
+fn record_lifetime_usage(
+    target: &mut UsagePeriod,
+    meta: &RequestMeta,
+    session_seen: &mut HashMap<String, u64>,
+    next_session_tick: &mut u64,
+) {
+    record_usage_common(target, meta);
+    if meta.session.is_empty() {
+        return;
+    }
+    let is_new = !target.sessions.contains_key(&meta.session);
+    if is_new && target.sessions.len() >= MAX_LIFETIME_SESSIONS {
+        let victim = session_seen
+            .iter()
+            .min_by_key(|(_, seen)| **seen)
+            .map(|(session, _)| session.clone())
+            .or_else(|| target.sessions.keys().next().cloned());
+        if let Some(victim) = victim {
+            target.sessions.remove(&victim);
+            session_seen.remove(&victim);
+        }
+    }
+    *next_session_tick = (*next_session_tick).wrapping_add(1);
+    session_seen.insert(meta.session.clone(), *next_session_tick);
+    target
+        .sessions
+        .entry(meta.session.clone())
+        .or_default()
+        .add(meta.usage);
+}
+
+fn record_usage_common(target: &mut UsagePeriod, meta: &RequestMeta) {
     target.requests += 1;
     if meta.usage_reported {
         target.reported += 1;
@@ -706,13 +779,6 @@ fn record_usage(target: &mut UsagePeriod, meta: &RequestMeta) {
         target
             .tiers
             .entry(meta.tier.clone())
-            .or_default()
-            .add(meta.usage);
-    }
-    if !meta.session.is_empty() {
-        target
-            .sessions
-            .entry(meta.session.clone())
             .or_default()
             .add(meta.usage);
     }
@@ -800,10 +866,19 @@ fn merge_counts(target: &mut BTreeMap<String, u64>, source: &BTreeMap<String, u6
     }
 }
 
-fn trim<T>(items: &mut Vec<T>, limit: usize) {
-    if items.len() > limit {
-        let excess = items.len() - limit;
-        items.drain(0..excess);
+fn prune_front<T>(
+    items: &mut VecDeque<T>,
+    cutoff: OffsetDateTime,
+    time: impl Fn(&T) -> OffsetDateTime,
+) {
+    while items.front().is_some_and(|item| time(item) < cutoff) {
+        items.pop_front();
+    }
+}
+
+fn trim_deque<T>(items: &mut VecDeque<T>, limit: usize) {
+    while items.len() > limit {
+        items.pop_front();
     }
 }
 
@@ -830,17 +905,7 @@ fn percentile(histogram: &[u64; 11], total: u64, percentile: f64) -> u64 {
     let target = (total as f64 * percentile).ceil() as u64;
     let mut seen = 0u64;
     let bounds = [
-        50u64,
-        100,
-        250,
-        500,
-        1000,
-        2500,
-        5000,
-        10000,
-        30000,
-        60000,
-        u64::MAX,
+        50u64, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 60001,
     ];
     for (index, count) in histogram.iter().enumerate() {
         seen += count;
@@ -848,7 +913,7 @@ fn percentile(histogram: &[u64; 11], total: u64, percentile: f64) -> u64 {
             return bounds[index.min(10)];
         }
     }
-    u64::MAX
+    60001
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -858,14 +923,16 @@ pub struct LogEvent {
     pub time: OffsetDateTime,
     pub level: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub component: String,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
 }
 
 pub struct LogBroker {
-    capacity: usize,
+    capacity: AtomicUsize,
     next: AtomicU64,
-    events: Mutex<Vec<LogEvent>>,
+    events: Mutex<VecDeque<LogEvent>>,
     sender: broadcast::Sender<LogEvent>,
 }
 
@@ -878,50 +945,58 @@ impl LogBroker {
         let capacity = capacity.max(1);
         let (sender, _) = broadcast::channel(capacity.min(8192));
         Self {
-            capacity,
+            capacity: AtomicUsize::new(capacity),
             next: AtomicU64::new(1),
-            events: Mutex::new(Vec::new()),
+            events: Mutex::new(VecDeque::new()),
             sender,
         }
     }
 
     pub fn resize(&self, capacity: usize) {
-        let mut events = self.events.lock();
         let capacity = capacity.max(1);
-        if events.len() > capacity {
-            let excess = events.len() - capacity;
-            events.drain(0..excess);
+        let mut events = self.events.lock();
+        self.capacity.store(capacity, Ordering::Relaxed);
+        while events.len() > capacity {
+            events.pop_front();
         }
     }
 
-    pub fn publish(&self, mut event: LogEvent) {
+    pub fn publish(&self, mut event: LogEvent) -> LogEvent {
         event.seq = self.next.fetch_add(1, Ordering::Relaxed);
         if event.time.unix_timestamp() == 0 {
             event.time = OffsetDateTime::now_utc();
         }
         {
             let mut events = self.events.lock();
-            events.push(event.clone());
-            if events.len() > self.capacity {
-                let excess = events.len() - self.capacity;
-                events.drain(0..excess);
+            events.push_back(event.clone());
+            let capacity = self.capacity.load(Ordering::Relaxed);
+            while events.len() > capacity {
+                events.pop_front();
             }
         }
-        let _ = self.sender.send(event);
+        let _ = self.sender.send(event.clone());
+        event
     }
 
     pub fn recent(&self, after: u64, limit: usize) -> (Vec<LogEvent>, bool) {
         let events = self.events.lock();
+        let oldest = events.front().map(|event| event.seq).unwrap_or(0);
+        let gap = after > 0 && oldest > 0 && after.saturating_add(1) < oldest;
+        let capacity = events.len();
+        let limit = if limit == 0 || limit > capacity {
+            capacity
+        } else {
+            limit
+        };
         let mut selected: Vec<LogEvent> = events
             .iter()
+            .rev()
             .filter(|event| event.seq > after)
+            .take(limit)
             .cloned()
             .collect();
-        let truncated = selected.len() > limit && limit > 0;
-        if truncated {
-            selected = selected.split_off(selected.len() - limit);
-        }
-        (selected, truncated)
+        selected.reverse();
+        (selected, gap)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<LogEvent> {
@@ -929,11 +1004,16 @@ impl LogBroker {
     }
 }
 
+struct LogFileState {
+    path: Option<PathBuf>,
+    file: Option<File>,
+    size: u64,
+    pending: Option<String>,
+    failed: bool,
+}
+
 pub struct LogFile {
-    path: Mutex<Option<PathBuf>>,
-    file: Mutex<Option<File>>,
-    size: AtomicU64,
-    error: Mutex<Option<String>>,
+    state: Mutex<LogFileState>,
 }
 
 impl Default for LogFile {
@@ -945,94 +1025,256 @@ impl Default for LogFile {
 impl LogFile {
     pub fn new() -> Self {
         Self {
-            path: Mutex::new(None),
-            file: Mutex::new(None),
-            size: AtomicU64::new(0),
-            error: Mutex::new(None),
+            state: Mutex::new(LogFileState {
+                path: None,
+                file: None,
+                size: 0,
+                pending: None,
+                failed: false,
+            }),
         }
     }
 
     pub fn apply(&self, path: &str) -> anyhow::Result<()> {
         let path = path.trim();
         if path.is_empty() {
-            *self.path.lock() = None;
-            *self.file.lock() = None;
-            self.size.store(0, Ordering::Relaxed);
+            let mut state = self.state.lock();
+            state.path = None;
+            state.file = None;
+            state.size = 0;
+            state.failed = false;
             return Ok(());
         }
-        let (file, size) = open_log_file(Path::new(path))?;
-        *self.path.lock() = Some(PathBuf::from(path));
-        *self.file.lock() = Some(file);
-        self.size.store(size, Ordering::Relaxed);
+        let target = clean_absolute_path(Path::new(path))?;
+        let mut state = self.state.lock();
+        if state.path.as_ref() == Some(&target) && state.file.is_some() {
+            return Ok(());
+        }
+        let (file, size) = open_log_file(&target)?;
+        state.path = Some(target);
+        state.file = Some(file);
+        state.size = size;
+        state.failed = false;
         Ok(())
     }
 
     pub fn path(&self) -> String {
-        self.path
+        self.state
             .lock()
+            .path
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_default()
     }
 
     pub fn close(&self) -> anyhow::Result<()> {
-        *self.file.lock() = None;
+        let mut state = self.state.lock();
+        state.path = None;
+        state.file = None;
+        state.size = 0;
+        state.failed = false;
         Ok(())
     }
 
     pub fn take_error(&self) -> Option<String> {
-        self.error.lock().take()
+        self.state.lock().pending.take()
     }
 
     pub fn write_line(&self, line: &str) {
-        if self.size.load(Ordering::Relaxed) + line.len() as u64 > LOG_FILE_LIMIT {
-            if let Some(path) = self.path.lock().clone() {
-                if let Err(error) = rotate(&path) {
-                    *self.error.lock() = Some(error.to_string());
+        let mut state = self.state.lock();
+        let Some(path) = state.path.clone() else {
+            return;
+        };
+        if state.file.is_none() {
+            match open_log_file(&path) {
+                Ok((file, size)) => {
+                    state.file = Some(file);
+                    state.size = size;
                 }
-                match open_log_file(&path) {
-                    Ok((opened, size)) => {
-                        *self.file.lock() = Some(opened);
-                        self.size.store(size, Ordering::Relaxed);
-                    }
-                    Err(error) => {
-                        *self.error.lock() = Some(error.to_string());
-                    }
+                Err(error) => {
+                    record_file_error(&mut state, &error);
+                    return;
                 }
             }
         }
-        let mut file = self.file.lock();
-        let Some(handle) = file.as_mut() else {
+        let record_len = line.len() as u64 + 1;
+        if state.size > 0
+            && (state.size >= LOG_FILE_LIMIT || record_len > LOG_FILE_LIMIT - state.size)
+        {
+            if let Err(error) = rotate_locked(&mut state) {
+                record_file_error(&mut state, &error);
+                return;
+            }
+        }
+        let Some(file) = state.file.as_mut() else {
             return;
         };
-        let _ = writeln!(handle, "{line}");
-        self.size
-            .fetch_add(line.len() as u64 + 1, Ordering::Relaxed);
+        let result = file
+            .write_all(line.as_bytes())
+            .and_then(|_| file.write_all(b"\n"));
+        match result {
+            Ok(()) => {
+                state.size += record_len;
+                state.failed = false;
+            }
+            Err(error) => record_file_error(&mut state, &anyhow!("write log file: {error}")),
+        }
+    }
+}
+
+fn record_file_error(state: &mut LogFileState, error: &anyhow::Error) {
+    if !state.failed && state.pending.is_none() {
+        state.pending = Some(error.to_string());
+    }
+    state.failed = true;
+}
+
+fn clean_absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let absolute = std::path::absolute(path).context("resolve log file path")?;
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    Ok(clean)
+}
+
+fn ensure_parent_dir(parent: &Path) -> anyhow::Result<()> {
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = Some(parent);
+    while let Some(directory) = cursor {
+        if directory.as_os_str().is_empty() || directory.exists() {
+            break;
+        }
+        missing.push(directory.to_path_buf());
+        cursor = directory.parent();
+    }
+    std::fs::create_dir_all(parent).context("create log directory")?;
+    #[cfg(unix)]
+    for directory in missing {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("set permissions on {}", directory.display()))?;
+    }
+    Ok(())
+}
+
+fn same_file(current: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        current.dev() == opened.dev() && current.ino() == opened.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (current, opened);
+        true
     }
 }
 
 fn open_log_file(path: &Path) -> anyhow::Result<(File, u64)> {
     if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_parent_dir(parent)?;
     }
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    match std::fs::symlink_metadata(path) {
+        Ok(info) if !info.file_type().is_file() => {
+            return Err(anyhow!("log file is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(anyhow!("inspect log file: {error}")),
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("open log file {}", path.display()))?;
+    let opened = file.metadata().context("inspect opened log file")?;
+    if !opened.file_type().is_file() {
+        return Err(anyhow!("opened log file is not a regular file"));
+    }
+    let current = std::fs::symlink_metadata(path).context("inspect log file")?;
+    if !current.file_type().is_file() || !same_file(&current, &opened) {
+        return Err(anyhow!("log file changed while opening"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .context("set log file permissions")?;
+    }
+    let size = opened.len();
     Ok((file, size))
 }
 
-fn rotate(path: &Path) -> anyhow::Result<()> {
-    let backup = path.with_extension(format!(
-        "{}.1",
-        path.extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("log")
-    ));
-    if path.exists() {
-        let _ = std::fs::rename(path, backup);
+fn rotation_backup(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".1");
+    PathBuf::from(backup)
+}
+
+fn rotate_locked(state: &mut LogFileState) -> anyhow::Result<()> {
+    let path = state
+        .path
+        .clone()
+        .ok_or_else(|| anyhow!("log file path is not configured"))?;
+    let current = std::fs::symlink_metadata(&path).context("inspect active log file")?;
+    let opened = state
+        .file
+        .as_ref()
+        .ok_or_else(|| anyhow!("log file is not open"))?
+        .metadata()
+        .context("inspect open log file")?;
+    if !current.file_type().is_file()
+        || !opened.file_type().is_file()
+        || !same_file(&current, &opened)
+    {
+        return Err(anyhow!(
+            "active log file was replaced or is not a regular file"
+        ));
     }
-    Ok(())
+    let backup = rotation_backup(&path);
+    match std::fs::symlink_metadata(&backup) {
+        Ok(info) if !info.file_type().is_file() => {
+            return Err(anyhow!("log backup is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(anyhow!("inspect log backup: {error}")),
+    }
+    match std::fs::remove_file(&backup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(anyhow!("remove previous log backup: {error}")),
+    }
+    state.file.take();
+    std::fs::rename(&path, &backup).context("rotate log file")?;
+    match open_log_file(&path) {
+        Ok((file, size)) => {
+            state.file = Some(file);
+            state.size = size;
+            state.failed = false;
+            Ok(())
+        }
+        Err(error) => {
+            state.size = 0;
+            Err(anyhow!("reopen log file: {error}"))
+        }
+    }
 }
 
 pub fn set_log_level(level: &str) -> &'static str {
@@ -1045,14 +1287,273 @@ pub fn set_log_level(level: &str) -> &'static str {
     }
 }
 
+fn level_filter(level: &str) -> LevelFilter {
+    match set_log_level(level) {
+        "trace" => LevelFilter::TRACE,
+        "debug" => LevelFilter::DEBUG,
+        "warn" => LevelFilter::WARN,
+        "error" => LevelFilter::ERROR,
+        _ => LevelFilter::INFO,
+    }
+}
+
+#[derive(Default)]
+struct EventVisitor {
+    message: Option<String>,
+    component: Option<String>,
+    fields: BTreeMap<String, String>,
+}
+
+impl EventVisitor {
+    fn insert(&mut self, field: &Field, value: String) {
+        match field.name() {
+            "message" => self.message = Some(value),
+            "component" => self.component = Some(value),
+            name => {
+                self.fields.insert(name.to_string(), value);
+            }
+        }
+    }
+}
+
+impl Visit for EventVisitor {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.insert(field, value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.insert(field, value.to_string());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.insert(field, value.to_string());
+    }
+
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        self.insert(field, value.to_string());
+    }
+
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        self.insert(field, value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.insert(field, value.to_string());
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.insert(field, value.to_string());
+    }
+
+    fn record_bytes(&mut self, field: &Field, value: &[u8]) {
+        self.insert(field, String::from_utf8_lossy(value).into_owned());
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.insert(field, value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.insert(field, format!("{value:?}"));
+    }
+}
+
+fn sensitive_log_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|character| !matches!(character, '_' | '-' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    if matches!(normalized.as_str(), "token" | "bearer" | "jwt") {
+        return true;
+    }
+    [
+        "password",
+        "authorization",
+        "cookie",
+        "secret",
+        "credential",
+        "apikey",
+        "privatekey",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "sessiontoken",
+        "idtoken",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+}
+
+fn format_log_time(time: OffsetDateTime) -> String {
+    use time::format_description::well_known::Rfc3339;
+    time.format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+fn serialize_log_record(event: &LogEvent) -> String {
+    let mut output = serde_json::Map::new();
+    for (key, value) in &event.fields {
+        output.insert(key.clone(), serde_json::Value::String(value.clone()));
+    }
+    output.insert(
+        "time".to_string(),
+        serde_json::Value::String(format_log_time(event.time)),
+    );
+    output.insert(
+        "level".to_string(),
+        serde_json::Value::String(event.level.clone()),
+    );
+    output.insert(
+        "message".to_string(),
+        serde_json::Value::String(event.message.clone()),
+    );
+    if !event.component.is_empty() {
+        output.insert(
+            "component".to_string(),
+            serde_json::Value::String(event.component.clone()),
+        );
+    }
+    serde_json::Value::Object(output).to_string()
+}
+
+struct StructuredLayer {
+    broker: Arc<LogBroker>,
+    file: Arc<LogFile>,
+    redactor: Arc<Redactor>,
+    stdout: bool,
+}
+
+impl StructuredLayer {
+    fn new(broker: Arc<LogBroker>, file: Arc<LogFile>, redactor: Arc<Redactor>) -> Self {
+        Self {
+            broker,
+            file,
+            redactor,
+            stdout: true,
+        }
+    }
+
+    fn emit_stdout(&self, line: &str) {
+        if self.stdout {
+            let mut output = std::io::stdout().lock();
+            let _ = writeln!(output, "{line}");
+        }
+    }
+
+    fn report_file_error(&self, error: &str) {
+        let mut fields = BTreeMap::new();
+        fields.insert("event".to_string(), "log_file_error".to_string());
+        fields.insert("error".to_string(), self.redactor.redact(error));
+        let event = LogEvent {
+            seq: 0,
+            time: OffsetDateTime::now_utc(),
+            level: "warn".to_string(),
+            message: "log file sink problem".to_string(),
+            component: "logging".to_string(),
+            fields,
+        };
+        self.emit_stdout(&serialize_log_record(&event));
+        self.broker.publish(event);
+    }
+}
+
+impl<S> Layer<S> for StructuredLayer
+where
+    S: Subscriber,
+{
+    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+        let mut visitor = EventVisitor::default();
+        event.record(&mut visitor);
+        let message = self
+            .redactor
+            .redact(visitor.message.as_deref().unwrap_or_default());
+        let component = self
+            .redactor
+            .redact(visitor.component.as_deref().unwrap_or_default());
+        let mut fields = BTreeMap::new();
+        for (key, value) in visitor.fields {
+            let redacted_key = self.redactor.redact(&key);
+            let redacted_value = if sensitive_log_key(&key) {
+                "***".to_string()
+            } else {
+                self.redactor.redact(&value)
+            };
+            fields.insert(redacted_key, redacted_value);
+        }
+        let record = LogEvent {
+            seq: 0,
+            time: OffsetDateTime::now_utc(),
+            level: event.metadata().level().as_str().to_ascii_lowercase(),
+            message,
+            component,
+            fields,
+        };
+        let line = serialize_log_record(&record);
+        self.emit_stdout(&line);
+        self.file.write_line(&line);
+        self.broker.publish(record);
+        if let Some(error) = self.file.take_error() {
+            self.report_file_error(&error);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct LoggingHandle {
+    filter: reload::Handle<LevelFilter, Registry>,
+    broker: Arc<LogBroker>,
+    file: Arc<LogFile>,
+    redactor: Arc<Redactor>,
+}
+
+impl LoggingHandle {
+    pub fn apply(&self, cfg: &Config, config_path: &str) {
+        self.redactor.replace(cfg);
+        let _ = self.filter.reload(level_filter(&cfg.logging.level));
+        self.broker.resize(cfg.logging.ring_size.max(1) as usize);
+        let path = cfg.log_file_path(config_path);
+        if let Err(error) = self.file.apply(&path) {
+            tracing::warn!(
+                component = "logging",
+                event = "log_file_open_failed",
+                error = %error,
+                "log file could not be opened; keeping previous sink"
+            );
+        }
+    }
+
+    pub fn broker(&self) -> Arc<LogBroker> {
+        self.broker.clone()
+    }
+
+    pub fn file(&self) -> Arc<LogFile> {
+        self.file.clone()
+    }
+}
+
+pub fn init_logging_with(
+    level: &str,
+    redactor: Arc<Redactor>,
+    broker: Arc<LogBroker>,
+    file: Arc<LogFile>,
+) -> anyhow::Result<LoggingHandle> {
+    let (filter, filter_handle) = reload::Layer::<LevelFilter, Registry>::new(level_filter(level));
+    let layer = StructuredLayer::new(broker.clone(), file.clone(), redactor.clone());
+    let subscriber = tracing_subscriber::registry().with(filter).with(layer);
+    let _ = tracing::subscriber::set_global_default(subscriber);
+    Ok(LoggingHandle {
+        filter: filter_handle,
+        broker,
+        file,
+        redactor,
+    })
+}
+
 pub fn init_logging(level: &str, redactor: Arc<Redactor>) -> anyhow::Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_new(set_log_level(level))
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = redactor;
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .try_init()
-        .ok();
+    let broker = log_hub(2000);
+    let file = Arc::new(LogFile::new());
+    let _ = init_logging_with(level, redactor, broker, file)?;
     Ok(())
 }
 
@@ -1060,10 +1561,14 @@ pub fn recover_message(error: &str) -> String {
     format!("panic recovered: {error}")
 }
 
-pub fn log_file_path(config_path: &str, logging: &crate::config::LoggingConfig) -> String {
-    let _ = logging;
-    let path = Path::new(config_path);
-    path.with_file_name("opencode2api.log")
+pub fn log_file_path(config_path: &str, logging: &LoggingConfig) -> String {
+    if logging.file_path.is_empty() || Path::new(&logging.file_path).is_absolute() {
+        return logging.file_path.clone();
+    }
+    Path::new(config_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(&logging.file_path)
         .display()
         .to_string()
 }

@@ -6,17 +6,20 @@ use crate::identity;
 use crate::oauth;
 use crate::telemetry::{LogBroker, Metrics};
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
-use axum::Router;
+use axum::{Extension, Router};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, Semaphore};
 use tower::ServiceExt;
@@ -24,17 +27,26 @@ use tower::ServiceExt;
 use crate::gateway::errors::{json_response, text_response};
 
 const SESSION_COOKIE: &str = "opencode2api_rust_session";
-const MAX_LOGIN_FAILURES: usize = 8;
-const LOGIN_WINDOW: Duration = Duration::from_secs(10 * 60);
+const MAX_LOGIN_FAILURES: usize = 5;
+const LOGIN_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MAX_LOGIN_WINDOWS: usize = 4096;
+const MAX_SESSIONS: usize = 2048;
+const MAX_LOGIN_CHECKS: usize = 4;
 
 #[derive(Clone, Debug)]
 struct Session {
+    username: String,
+    auth_version: String,
     csrf: String,
     expires_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedSession {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    auth_version: String,
     csrf: String,
     expires_at: i64,
 }
@@ -64,6 +76,7 @@ pub struct Server {
     debug_attempts: Mutex<HashMap<String, LoginWindow>>,
     last_inference: Mutex<Option<Value>>,
     proxy_checks: Arc<Semaphore>,
+    login_checks: Arc<Semaphore>,
 }
 
 impl Server {
@@ -76,22 +89,44 @@ impl Server {
             .with_file_name("webui-sessions.json")
             .to_path_buf();
         let mut sessions = HashMap::new();
+        let cfg = manager.config();
+        let auth_version = cfg.webui.auth_version();
         if let Ok(data) = std::fs::read(&session_path) {
             if let Ok(items) = serde_json::from_slice::<HashMap<String, PersistedSession>>(&data) {
                 let now = OffsetDateTime::now_utc();
-                for (token, item) in items {
+                let mut loaded = Vec::new();
+                for (stored, item) in items {
+                    if item.auth_version.is_empty() || item.auth_version != auth_version {
+                        continue;
+                    }
                     if let Ok(expires_at) = OffsetDateTime::from_unix_timestamp(item.expires_at) {
                         if expires_at > now {
-                            sessions.insert(
-                                token,
+                            let key = if is_token_digest(&stored) {
+                                stored
+                            } else {
+                                token_digest(&stored)
+                            };
+                            loaded.push((
+                                key,
                                 Session {
+                                    username: if item.username.is_empty() {
+                                        cfg.webui.username.clone()
+                                    } else {
+                                        item.username
+                                    },
+                                    auth_version: item.auth_version,
                                     csrf: item.csrf,
                                     expires_at,
                                 },
-                            );
+                            ));
                         }
                     }
                 }
+                loaded.sort_by_key(|(_, session)| session.expires_at);
+                if loaded.len() > MAX_SESSIONS {
+                    loaded.drain(..loaded.len() - MAX_SESSIONS);
+                }
+                sessions.extend(loaded);
             }
         }
         Self {
@@ -106,6 +141,7 @@ impl Server {
             debug_attempts: Mutex::new(HashMap::new()),
             last_inference: Mutex::new(None),
             proxy_checks: Arc::new(Semaphore::new(8)),
+            login_checks: Arc::new(Semaphore::new(MAX_LOGIN_CHECKS)),
         }
     }
 
@@ -154,26 +190,48 @@ impl Server {
 
     fn session_for(&self, headers: &HeaderMap) -> Option<(String, Session)> {
         let token = cookie_value(headers, SESSION_COOKIE)?;
+        let key = token_digest(&token);
+        let auth_version = self.manager.webui_auth_version();
         let mut sessions = self.sessions.lock();
-        let session = sessions.get(&token)?.clone();
-        if session.expires_at <= OffsetDateTime::now_utc() {
-            sessions.remove(&token);
+        let session = sessions.get(&key)?.clone();
+        if session.expires_at <= OffsetDateTime::now_utc() || session.auth_version != auth_version {
+            sessions.remove(&key);
             drop(sessions);
             self.persist_sessions();
             return None;
         }
-        Some((token, session))
+        Some((key, session))
+    }
+
+    fn session_key_valid(&self, key: &str) -> bool {
+        let auth_version = self.manager.webui_auth_version();
+        let mut sessions = self.sessions.lock();
+        let Some(session) = sessions.get(key) else {
+            return false;
+        };
+        if session.expires_at <= OffsetDateTime::now_utc() || session.auth_version != auth_version {
+            sessions.remove(key);
+            drop(sessions);
+            self.persist_sessions();
+            return false;
+        }
+        true
     }
 
     fn persist_sessions(&self) {
         let mut sessions = self.sessions.lock();
-        sessions.retain(|_, session| session.expires_at > OffsetDateTime::now_utc());
+        let auth_version = self.manager.webui_auth_version();
+        sessions.retain(|_, session| {
+            session.expires_at > OffsetDateTime::now_utc() && session.auth_version == auth_version
+        });
         let items: HashMap<String, PersistedSession> = sessions
             .iter()
-            .map(|(token, session)| {
+            .map(|(key, session)| {
                 (
-                    token.clone(),
+                    key.clone(),
                     PersistedSession {
+                        username: session.username.clone(),
+                        auth_version: session.auth_version.clone(),
                         csrf: session.csrf.clone(),
                         expires_at: session.expires_at.unix_timestamp(),
                     },
@@ -203,10 +261,10 @@ impl Server {
         self.session_for(headers)
             .map(|(_, session)| session)
             .ok_or_else(|| {
-                json_response(
+                admin_error(
                     StatusCode::UNAUTHORIZED,
-                    &json!({"error": "authentication required"}),
-                    "",
+                    "authentication_required",
+                    "login required",
                 )
             })
     }
@@ -217,15 +275,68 @@ impl Server {
             .get("x-csrf-token")
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        if token.is_empty() || token != session.csrf {
-            return Err(json_response(
+        if token.is_empty() || !constant_time_eq(token, &session.csrf) {
+            return Err(admin_error(
                 StatusCode::FORBIDDEN,
-                &json!({"error": "invalid CSRF token"}),
-                "",
+                "csrf_failed",
+                "invalid CSRF token",
+            ));
+        }
+        if !origin_allowed(headers) {
+            return Err(admin_error(
+                StatusCode::FORBIDDEN,
+                "origin_failed",
+                "request origin does not match this server",
             ));
         }
         Ok(session)
     }
+}
+
+fn token_digest(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn is_token_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    left.len() == right.len() && bool::from(left.as_bytes().ct_eq(right.as_bytes()))
+}
+
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return true;
+    };
+    if origin.is_empty() {
+        return true;
+    }
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let scheme = if request_is_secure(headers) {
+        "https"
+    } else {
+        "http"
+    };
+    let Ok(parsed) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Ok(expected) = url::Url::parse(&format!("{scheme}://{host}")) else {
+        return false;
+    };
+    parsed.scheme().eq_ignore_ascii_case(expected.scheme())
+        && parsed.host_str() == expected.host_str()
+        && parsed.port_or_known_default() == expected.port_or_known_default()
 }
 
 fn request_is_secure(headers: &HeaderMap) -> bool {
@@ -260,7 +371,7 @@ fn session_cookie(token: &str, ttl: Duration, secure: bool) -> String {
     .format(&format)
     .unwrap_or_else(|_| "Thu, 01 Jan 1970 00:00:00 GMT".to_string());
     let mut cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}; Expires={expires}",
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}; Expires={expires}",
         ttl.as_secs()
     );
     if secure {
@@ -271,7 +382,7 @@ fn session_cookie(token: &str, ttl: Duration, secure: bool) -> String {
 
 fn cleared_session_cookie(secure: bool) -> String {
     let mut cookie = format!(
-        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
     );
     if secure {
         cookie.push_str("; Secure");
@@ -321,76 +432,186 @@ struct LoginRequest {
     password: String,
 }
 
-async fn login(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
-    let remote = headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .unwrap_or("local")
-        .to_string();
-    {
-        let mut logins = server.logins.lock();
-        let window = logins.entry(remote.clone()).or_default();
-        if window
-            .started
-            .map(|started| started.elapsed() > LOGIN_WINDOW)
-            .unwrap_or(true)
-        {
-            window.failures = 0;
-            window.started = Some(Instant::now());
-        }
-        if window.failures >= MAX_LOGIN_FAILURES {
-            return json_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                &json!({"error": "too many failed sign-in attempts"}),
-                "",
-            );
-        }
+fn peer_ip(remote: Option<&Extension<ConnectInfo<SocketAddr>>>) -> String {
+    remote
+        .map(|Extension(ConnectInfo(address))| address.ip().to_string())
+        .unwrap_or_else(|| "local".to_string())
+}
+
+fn verify_admin_password_values(hash: &str, plain: &str, supplied: &str) -> bool {
+    if !hash.is_empty() {
+        config::verify_password(hash, supplied)
+    } else {
+        !plain.is_empty() && constant_time_eq(supplied, plain)
     }
+}
+
+async fn verify_admin_password(hash: String, plain: String, supplied: String) -> bool {
+    tokio::task::spawn_blocking(move || verify_admin_password_values(&hash, &plain, &supplied))
+        .await
+        .unwrap_or(false)
+}
+
+fn format_log_time(time: OffsetDateTime) -> String {
+    time.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+fn remove_oldest_login_window(logins: &mut HashMap<String, LoginWindow>) {
+    let oldest = logins
+        .iter()
+        .min_by_key(|(_, window)| window.started)
+        .map(|(client, _)| client.clone());
+    if let Some(client) = oldest {
+        logins.remove(&client);
+    }
+}
+
+fn reserve_login_attempt(server: &Server, client: &str) -> bool {
+    let now = Instant::now();
+    let mut logins = server.logins.lock();
+    if logins.len() > 1024 {
+        logins.retain(|_, window| {
+            window
+                .started
+                .map(|started| now.saturating_duration_since(started) <= LOGIN_WINDOW)
+                .unwrap_or(false)
+        });
+    }
+    let expired = logins
+        .get(client)
+        .map(|window| {
+            window
+                .started
+                .map(|started| now.saturating_duration_since(started) > LOGIN_WINDOW)
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
+    if expired {
+        if !logins.contains_key(client) && logins.len() >= MAX_LOGIN_WINDOWS {
+            remove_oldest_login_window(&mut logins);
+        }
+        logins.insert(
+            client.to_string(),
+            LoginWindow {
+                failures: 0,
+                started: Some(now),
+            },
+        );
+    }
+    let Some(window) = logins.get_mut(client) else {
+        return false;
+    };
+    if window.failures >= MAX_LOGIN_FAILURES {
+        return false;
+    }
+    window.failures += 1;
+    true
+}
+
+fn remove_earliest_session(sessions: &mut HashMap<String, Session>) {
+    let earliest = sessions
+        .iter()
+        .min_by_key(|(_, session)| session.expires_at)
+        .map(|(key, _)| key.clone());
+    if let Some(key) = earliest {
+        sessions.remove(&key);
+    }
+}
+
+async fn login(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    remote: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Bytes,
+) -> Response {
+    let client = peer_ip(remote.as_ref());
     let request: LoginRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
-        Err(_) => {
-            return json_response(
+        Err(error) => {
+            return admin_error(
                 StatusCode::BAD_REQUEST,
-                &json!({"error": "invalid login request"}),
-                "",
+                "invalid_request",
+                &format!("invalid login request: {error}"),
             )
         }
     };
-    let cfg = server.manager.config();
-    let valid_user = request.username == cfg.webui.username;
-    let valid_password = if !cfg.webui.password_hash.is_empty() {
-        config::verify_password(&cfg.webui.password_hash, &request.password)
-    } else {
-        !cfg.webui.password.is_empty() && request.password == cfg.webui.password
+    let Ok(_permit) = server.login_checks.clone().try_acquire_owned() else {
+        return admin_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many login attempts; try again later",
+        );
     };
-    if !valid_user || !valid_password {
-        let mut logins = server.logins.lock();
-        let window = logins.entry(remote).or_default();
-        window.failures += 1;
-        window.started = Some(Instant::now());
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            &json!({"error": "invalid username or password"}),
-            "",
+    if !reserve_login_attempt(&server, &client) {
+        return admin_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many login attempts; try again later",
         );
     }
-    let token = identity::random_id("adm", 24);
-    let csrf = identity::random_id("csrf", 18);
+    let cfg = server.manager.config();
+    let valid_user = constant_time_eq(&request.username, &cfg.webui.username);
+    let valid_password = verify_admin_password(
+        cfg.webui.password_hash.clone(),
+        cfg.webui.password.clone(),
+        request.password.clone(),
+    )
+    .await;
+    if !valid_user || !valid_password {
+        tracing::warn!(
+            component = "auth",
+            event = "login_failed",
+            client_ip = %client,
+            "admin login failed"
+        );
+        return admin_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "invalid username or password",
+        );
+    }
+    let token = identity::random_id("adm", 32);
+    let csrf = identity::random_id("csrf", 24);
     let ttl_minutes = cfg.webui.session_ttl_minutes.max(1);
     let ttl = Duration::from_secs(ttl_minutes as u64 * 60);
-    server.sessions.lock().insert(
-        token.clone(),
-        Session {
-            csrf: csrf.clone(),
-            expires_at: OffsetDateTime::now_utc() + time::Duration::seconds(ttl_minutes * 60),
-        },
-    );
+    let now = OffsetDateTime::now_utc();
+    let expires_at = now + time::Duration::seconds(ttl_minutes * 60);
+    {
+        let mut logins = server.logins.lock();
+        logins.remove(&client);
+    }
+    {
+        let mut sessions = server.sessions.lock();
+        sessions.retain(|_, session| session.expires_at > now);
+        if sessions.len() >= MAX_SESSIONS {
+            remove_earliest_session(&mut sessions);
+        }
+        sessions.insert(
+            token_digest(&token),
+            Session {
+                username: cfg.webui.username.clone(),
+                auth_version: cfg.webui.auth_version(),
+                csrf: csrf.clone(),
+                expires_at,
+            },
+        );
+    }
     server.persist_sessions();
+    tracing::info!(
+        component = "auth",
+        event = "login_succeeded",
+        client_ip = %client,
+        "admin login succeeded"
+    );
     let mut response = json_response(
         StatusCode::OK,
-        &json!({"authenticated": true, "csrf_token": csrf}),
+        &json!({
+            "authenticated": true,
+            "username": cfg.webui.username,
+            "csrf_token": csrf,
+            "expires_at": format_log_time(expires_at),
+        }),
         "",
     );
     let cookie = session_cookie(&token, ttl, request_is_secure(&headers));
@@ -401,15 +622,19 @@ async fn login(State(server): State<Arc<Server>>, headers: HeaderMap, body: Byte
 }
 
 async fn session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
-    let response = match server.require_session(&headers) {
-        Ok(session) => json_response(
-            StatusCode::OK,
-            &json!({"authenticated": true, "csrf_token": session.csrf}),
-            "",
-        ),
-        Err(_) => json_response(StatusCode::OK, &json!({"authenticated": false}), ""),
-    };
-    no_store(response)
+    if let Err(response) = server.require_session(&headers) {
+        return response;
+    }
+    no_store(json_response(
+        StatusCode::OK,
+        &json!({
+            "authenticated": true,
+            "username": session.username,
+            "csrf_token": session.csrf,
+            "expires_at": format_log_time(session.expires_at),
+        }),
+        "",
+    ))
 }
 
 async fn logout(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
@@ -417,17 +642,18 @@ async fn logout(State(server): State<Arc<Server>>, headers: HeaderMap) -> Respon
         return response;
     }
     if let Some(token) = cookie_value(&headers, SESSION_COOKIE) {
-        server.sessions.lock().remove(&token);
+        server.sessions.lock().remove(&token_digest(&token));
         server.persist_sessions();
     }
-    let mut response = json_response(StatusCode::OK, &json!({"ok": true}), "");
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
     let cookie = cleared_session_cookie(request_is_secure(&headers));
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie)
             .unwrap_or_else(|_| HeaderValue::from_static("opencode2api_rust_session=")),
     );
-    no_store(response)
+    response
 }
 
 fn config_view(cfg: &Config) -> Value {
@@ -520,10 +746,10 @@ async fn put_config(
     let request: Value = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(error) => {
-            return json_response(
+            return admin_error(
                 StatusCode::BAD_REQUEST,
-                &json!({"error": format!("invalid configuration: {error}")}),
-                "",
+                "invalid_request",
+                &format!("invalid configuration: {error}"),
             )
         }
     };
@@ -531,19 +757,19 @@ async fn put_config(
     let mut candidate = current.clone();
     match resolve_secret_inputs(request.get("server_keys"), &current.server_keys) {
         Ok(value) => candidate.server_keys = value,
-        Err(error) => return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), ""),
+        Err(error) => return admin_error(StatusCode::BAD_REQUEST, "invalid_server_keys", &error),
     }
     match resolve_secret_inputs(request.get("zen_keys"), &current.zen_keys) {
         Ok(value) => candidate.zen_keys = value,
-        Err(error) => return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), ""),
+        Err(error) => return admin_error(StatusCode::BAD_REQUEST, "invalid_zen_keys", &error),
     }
     match resolve_secret_inputs(request.get("go_keys"), &current.go_keys) {
         Ok(value) => candidate.go_keys = value,
-        Err(error) => return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), ""),
+        Err(error) => return admin_error(StatusCode::BAD_REQUEST, "invalid_go_keys", &error),
     }
     match resolve_secret_inputs(request.get("proxies"), &current.proxies) {
         Ok(value) => candidate.proxies = value,
-        Err(error) => return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), ""),
+        Err(error) => return admin_error(StatusCode::BAD_REQUEST, "invalid_proxies", &error),
     }
     if let Some(value) = request.get("listen").and_then(Value::as_str) {
         candidate.listen = value.to_string();
@@ -573,7 +799,7 @@ async fn put_config(
         replace_config_field(&request, "prefer", &mut candidate.prefer),
     ];
     if let Some(error) = replacement_errors.into_iter().flatten().next() {
-        return json_response(StatusCode::BAD_REQUEST, &json!({"error": error}), "");
+        return admin_error(StatusCode::BAD_REQUEST, "invalid_request", &error);
     }
     if let Some(webui) = request.get("webui") {
         if let Some(value) = webui.get("enabled").and_then(Value::as_bool) {
@@ -601,10 +827,10 @@ async fn put_config(
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": server.manager.redact(&error.to_string())}),
-            "",
+            "configuration_rejected",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -669,11 +895,11 @@ async fn reload_config(State(server): State<Arc<Server>>, headers: HeaderMap) ->
         return response;
     }
     match server.manager.reload().await {
-        Ok(result) => json_response(StatusCode::OK, &json!(result), ""),
-        Err(error) => json_response(
+        Ok(result) => no_store(json_response(StatusCode::OK, &json!(result), "")),
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": error.to_string()}),
-            "",
+            "reload_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -688,32 +914,34 @@ async fn reveal_config(
     }
     let request: Value = match serde_json::from_slice(&body) {
         Ok(request) => request,
-        Err(_) => {
-            return json_response(
+        Err(error) => {
+            return admin_error(
                 StatusCode::BAD_REQUEST,
-                &json!({"error": "invalid request"}),
-                "",
+                "invalid_request",
+                &format!("invalid request: {error}"),
             )
         }
     };
     let password = request
         .get("password")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_string();
     let cfg = server.manager.config();
-    let valid = if !cfg.webui.password_hash.is_empty() {
-        config::verify_password(&cfg.webui.password_hash, password)
-    } else {
-        !cfg.webui.password.is_empty() && password == cfg.webui.password
-    };
+    let valid = verify_admin_password(
+        cfg.webui.password_hash.clone(),
+        cfg.webui.password.clone(),
+        password,
+    )
+    .await;
     if !valid {
-        return json_response(
+        return admin_error(
             StatusCode::FORBIDDEN,
-            &json!({"error": "password verification failed"}),
-            "",
+            "verification_failed",
+            "password verification failed",
         );
     }
-    let mut response = json_response(
+    no_store(json_response(
         StatusCode::OK,
         &json!({
             "server_keys": cfg.server_keys,
@@ -722,11 +950,7 @@ async fn reveal_config(
             "proxies": cfg.proxies,
         }),
         "",
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    ))
 }
 
 #[derive(Deserialize)]
@@ -822,44 +1046,123 @@ async fn check_proxy(
     response
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountUpdateRequest {
+    current_password: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    new_password: String,
+}
+
 async fn update_account(
     State(server): State<Arc<Server>>,
     headers: HeaderMap,
+    remote: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
-    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let username = request
-        .get("username")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let password = request
-        .get("password")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let request: AccountUpdateRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("invalid request: {error}"),
+            )
+        }
+    };
+    let cfg = server.manager.config();
+    let verified = verify_admin_password(
+        cfg.webui.password_hash.clone(),
+        cfg.webui.password.clone(),
+        request.current_password,
+    )
+    .await;
+    if !verified {
+        return admin_error(
+            StatusCode::FORBIDDEN,
+            "verification_failed",
+            "current password is incorrect",
+        );
+    }
+    let new_hash = if request.new_password.is_empty() {
+        None
+    } else {
+        if request.new_password.chars().count() < 6 {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                "account_update_failed",
+                "webui.password must contain at least 6 characters",
+            );
+        }
+        let password = request.new_password;
+        match tokio::task::spawn_blocking(move || config::hash_password(&password)).await {
+            Ok(Ok(hash)) => Some(hash),
+            Ok(Err(error)) => {
+                return admin_error(
+                    StatusCode::BAD_REQUEST,
+                    "account_update_failed",
+                    &error.to_string(),
+                )
+            }
+            Err(_) => {
+                return admin_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "could not update the account",
+                )
+            }
+        }
+    };
+    let expected_version = cfg.webui.auth_version();
+    let username = request.username.trim().to_string();
     let result = server
         .manager
-        .update(|cfg| {
+        .update(move |cfg| {
+            if cfg.webui.auth_version() != expected_version {
+                return Err(anyhow::anyhow!("management account changed; sign in again"));
+            }
             if !username.is_empty() {
                 cfg.webui.username = username;
             }
-            if !password.is_empty() {
-                cfg.webui.password_hash = config::hash_password(&password)?;
+            if let Some(hash) = new_hash {
+                cfg.webui.password_hash = hash;
                 cfg.webui.password.clear();
             }
             Ok(())
         })
         .await;
     match result {
-        Ok(_) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
-        Err(error) => json_response(
+        Ok(_) => {
+            server.sessions.lock().clear();
+            server.persist_sessions();
+            server.oauth.lock().clear();
+            let client = peer_ip(remote.as_ref());
+            tracing::info!(
+                component = "auth",
+                event = "account_updated",
+                client_ip = %client,
+                "admin account updated"
+            );
+            let mut response = json_response(
+                StatusCode::OK,
+                &json!({"ok": true, "updated": true, "reauthenticate": true}),
+                "",
+            );
+            let cookie = cleared_session_cookie(request_is_secure(&headers));
+            if let Ok(value) = HeaderValue::from_str(&cookie) {
+                response.headers_mut().insert(header::SET_COOKIE, value);
+            }
+            no_store(response)
+        }
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": error.to_string()}),
-            "",
+            "account_update_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -911,44 +1214,42 @@ async fn debug_models(State(server): State<Arc<Server>>, headers: HeaderMap) -> 
     response
 }
 
-fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "local".to_string())
-}
-
 fn allow_debug(server: &Server, client: &str) -> bool {
     let mut attempts = server.debug_attempts.lock();
     let now = Instant::now();
-    let window = attempts.entry(client.to_string()).or_default();
-    if window
-        .started
-        .map(|started| started.elapsed() >= Duration::from_secs(60))
-        .unwrap_or(true)
-    {
-        window.failures = 0;
-        window.started = Some(now);
+    let expired = attempts
+        .get(client)
+        .map(|window| {
+            window
+                .started
+                .map(|started| now.saturating_duration_since(started) >= Duration::from_secs(60))
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
+    if expired {
+        if !attempts.contains_key(client) && attempts.len() >= 4096 {
+            remove_oldest_login_window(&mut attempts);
+        }
+        attempts.insert(
+            client.to_string(),
+            LoginWindow {
+                failures: 0,
+                started: Some(now),
+            },
+        );
     }
+    let Some(window) = attempts.get_mut(client) else {
+        return false;
+    };
     if window.failures >= 12 {
         return false;
     }
     window.failures += 1;
-    if attempts.len() > 4096 {
+    if attempts.len() > 1024 {
         attempts.retain(|_, candidate| {
             candidate
                 .started
-                .map(|started| now.duration_since(started) < Duration::from_secs(60))
+                .map(|started| now.saturating_duration_since(started) < Duration::from_secs(60))
                 .unwrap_or(false)
         });
     }
@@ -1014,26 +1315,27 @@ fn classify_key_test(status: u16) -> String {
 async fn debug_inference(
     State(server): State<Arc<Server>>,
     headers: HeaderMap,
+    remote: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Response {
     if let Err(response) = server.require_csrf(&headers) {
         return response;
     }
-    let ip = client_ip(&headers);
+    let ip = peer_ip(remote.as_ref());
     if !allow_debug(&server, &ip) {
-        return json_response(
+        return admin_error(
             StatusCode::TOO_MANY_REQUESTS,
-            &json!({"error": "too many Playground requests; retry in one minute", "code": "debug_rate_limited"}),
-            "",
+            "debug_rate_limited",
+            "too many Playground requests; retry in one minute",
         );
     }
     let request: Value = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(error) => {
-            return json_response(
+            return admin_error(
                 StatusCode::BAD_REQUEST,
-                &json!({"error": error.to_string(), "code": "invalid_request"}),
-                "",
+                "invalid_request",
+                &error.to_string(),
             )
         }
     };
@@ -1042,17 +1344,17 @@ async fn debug_inference(
         .and_then(Value::as_str)
         .unwrap_or("chat");
     let Some(protocol) = crate::protocol::Protocol::from_str(protocol_name) else {
-        return json_response(
+        return admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "protocol must be chat, responses, or anthropic", "code": "invalid_protocol"}),
-            "",
+            "invalid_protocol",
+            "protocol must be chat, responses, or anthropic",
         );
     };
     let Some(mut payload) = request.get("request").and_then(Value::as_object).cloned() else {
-        return json_response(
+        return admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "request must be a JSON object", "code": "invalid_request"}),
-            "",
+            "invalid_request",
+            "request must be a JSON object",
         );
     };
     payload.insert("stream".into(), Value::Bool(false));
@@ -1062,10 +1364,10 @@ async fn debug_inference(
         .unwrap_or_default()
         .to_string();
     if model.is_empty() {
-        return json_response(
+        return admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "request.model is required", "code": "invalid_request"}),
-            "",
+            "invalid_request",
+            "request.model is required",
         );
     }
     let key = request
@@ -1082,10 +1384,10 @@ async fn debug_inference(
         key_mode = "auto".to_string();
     }
     if key_mode != "auto" && key_mode != "selected" {
-        return json_response(
+        return admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "key.mode must be auto or selected", "code": "invalid_key_mode"}),
-            "",
+            "invalid_key_mode",
+            "key.mode must be auto or selected",
         );
     }
     let mut selected_key: Option<debug_key_view::View> = None;
@@ -1098,10 +1400,10 @@ async fn debug_inference(
             .and_then(|items| items.iter().find(|item| item.id == id))
             .cloned();
         let Some(found) = found else {
-            return json_response(
+            return admin_error(
                 StatusCode::BAD_REQUEST,
-                &json!({"error": "selected key is not configured", "code": "unknown_key_id"}),
-                "",
+                "unknown_key_id",
+                "selected key is not configured",
             );
         };
         selected_key = Some(debug_key_view::View {
@@ -1129,10 +1431,10 @@ async fn debug_inference(
                 name.is_empty() || name == candidate
             });
             if !matched {
-                return json_response(
+                return admin_error(
                     StatusCode::BAD_REQUEST,
-                    &json!({"error": "relay.index or relay.name does not match a configured relay", "code": "unknown_relay"}),
-                    "",
+                    "unknown_relay",
+                    "relay.index or relay.name does not match a configured relay",
                 );
             }
         }
@@ -1144,19 +1446,19 @@ async fn debug_inference(
     let cfg = server.manager.config();
     let server_key = cfg.first_enabled_server_key();
     if server_key.is_empty() {
-        return json_response(
+        return admin_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            &json!({"error": "no local server key is configured", "code": "debug_unavailable"}),
-            "",
+            "debug_unavailable",
+            "no local server key is configured",
         );
     }
     let encoded = match serde_json::to_vec(&Value::Object(payload)) {
         Ok(encoded) => encoded,
         Err(_) => {
-            return json_response(
+            return admin_error(
                 StatusCode::BAD_REQUEST,
-                &json!({"error": "request contains unsupported JSON values", "code": "invalid_request"}),
-                "",
+                "invalid_request",
+                "request contains unsupported JSON values",
             )
         }
     };
@@ -1175,10 +1477,10 @@ async fn debug_inference(
     let internal = match internal {
         Ok(internal) => internal,
         Err(_) => {
-            return json_response(
+            return admin_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &json!({"error": "could not construct Gateway request", "code": "debug_request_failed"}),
-                "",
+                "debug_request_failed",
+                "could not construct Gateway request",
             )
         }
     };
@@ -1188,10 +1490,10 @@ async fn debug_inference(
     let response = match response {
         Ok(response) => response,
         Err(_) => {
-            return json_response(
+            return admin_error(
                 StatusCode::BAD_GATEWAY,
-                &json!({"error": "gateway request failed", "code": "debug_request_failed"}),
-                "",
+                "debug_request_failed",
+                "gateway request failed",
             )
         }
     };
@@ -1250,11 +1552,11 @@ async fn availability(State(server): State<Arc<Server>>, headers: HeaderMap) -> 
     }
     let resources = server.manager.resources();
     let items = server.manager.availability_snapshot();
-    json_response(
+    no_store(json_response(
         StatusCode::OK,
         &json!({"models": resources.models, "availability": items}),
         "",
-    )
+    ))
 }
 
 async fn restore_model(
@@ -1271,18 +1573,18 @@ async fn restore_model(
         .and_then(Value::as_str)
         .unwrap_or_default();
     if model.is_empty() {
-        return json_response(
+        return admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "model is required"}),
-            "",
+            "invalid_request",
+            "model is required",
         );
     }
     match server.manager.restore_model(model) {
         Ok(()) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": error.to_string()}),
-            "",
+            "restore_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -1301,10 +1603,10 @@ async fn manual_model(
         .and_then(Value::as_str)
         .unwrap_or_default();
     if model.is_empty() {
-        return json_response(
+        return admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "model is required"}),
-            "",
+            "invalid_request",
+            "model is required",
         );
     }
     let manual = request
@@ -1313,10 +1615,10 @@ async fn manual_model(
         .unwrap_or(false);
     match server.manager.set_manual_model(model, manual) {
         Ok(()) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": error.to_string()}),
-            "",
+            "manual_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -1333,10 +1635,10 @@ async fn probe_models(State(server): State<Arc<Server>>, headers: HeaderMap) -> 
     });
     match pricing {
         Ok(()) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_GATEWAY,
-            &json!({"error": error.to_string()}),
-            "",
+            "probe_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -1361,15 +1663,22 @@ async fn save_rotation(
         return response;
     }
     let mut candidate = server.manager.config();
-    if let Ok(rotation) = serde_json::from_slice(&body) {
-        candidate.rotation = rotation;
-    }
+    candidate.rotation = match serde_json::from_slice(&body) {
+        Ok(rotation) => rotation,
+        Err(error) => {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("invalid rotation configuration: {error}"),
+            )
+        }
+    };
     match server.manager.apply(candidate, true).await {
         Ok(_) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": error.to_string()}),
-            "",
+            "rotation_rejected",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -1393,10 +1702,10 @@ async fn select_rotation(
         .unwrap_or_default();
     match server.manager.select_rotation(group, model) {
         Ok(()) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": error.to_string()}),
-            "",
+            "rotation_rejected",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -1607,10 +1916,10 @@ async fn oauth_start(server: &Server, plan: oauth::Plan) -> Response {
                 "",
             )
         }
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_GATEWAY,
-            &json!({"error": error.to_string()}),
-            "",
+            "oauth_start_failed",
+            &error.to_string(),
         ),
     }
 }
@@ -1618,18 +1927,18 @@ async fn oauth_start(server: &Server, plan: oauth::Plan) -> Response {
 async fn oauth_poll(server: &Server, plan: oauth::Plan) -> Response {
     let pending = server.oauth.lock().get(plan.as_str()).cloned();
     let Some(pending) = pending else {
-        return json_response(
+        return admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "no sign-in is in progress"}),
-            "",
+            "login_not_found",
+            "no sign-in is in progress",
         );
     };
     if OffsetDateTime::now_utc() - pending.started > time::Duration::minutes(15) {
         server.oauth.lock().remove(plan.as_str());
-        return json_response(
+        return admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": "sign-in expired, start a new one"}),
-            "",
+            "login_not_found",
+            "sign-in expired, start a new one",
         );
     }
     let token = match server.oauth_client.poll(&pending.device_code).await {
@@ -1639,16 +1948,16 @@ async fn oauth_poll(server: &Server, plan: oauth::Plan) -> Response {
             if message.contains("awaiting approval") || message.contains("slow down") {
                 return json_response(StatusCode::ACCEPTED, &json!({"pending": true}), "");
             }
-            return json_response(StatusCode::BAD_GATEWAY, &json!({"error": message}), "");
+            return admin_error(StatusCode::BAD_GATEWAY, "oauth_poll_failed", &message);
         }
     };
     let (user, _organizations) = match server.oauth_client.identify(&token).await {
         Ok(value) => value,
         Err(error) => {
-            return json_response(
+            return admin_error(
                 StatusCode::BAD_GATEWAY,
-                &json!({"error": error.to_string()}),
-                "",
+                "oauth_poll_failed",
+                &error.to_string(),
             )
         }
     };
@@ -1667,10 +1976,10 @@ async fn oauth_poll(server: &Server, plan: oauth::Plan) -> Response {
     {
         Ok(routes) => routes,
         Err(error) => {
-            return json_response(
+            return admin_error(
                 StatusCode::BAD_GATEWAY,
-                &json!({"error": error.to_string()}),
-                "",
+                "oauth_poll_failed",
+                &error.to_string(),
             )
         }
     };
@@ -1703,10 +2012,10 @@ async fn oauth_poll(server: &Server, plan: oauth::Plan) -> Response {
                 "",
             )
         }
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({"error": error.to_string()}),
-            "",
+            "internal_error",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -1729,10 +2038,10 @@ async fn oauth_disconnect(server: &Server, plan: oauth::Plan) -> Response {
         .await;
     match result {
         Ok(_) => json_response(StatusCode::OK, &json!({"ok": true}), ""),
-        Err(error) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({"error": error.to_string()}),
-            "",
+        Err(error) => admin_error(
+            StatusCode::BAD_REQUEST,
+            "disconnect_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -1890,10 +2199,10 @@ async fn create_api_key(
     let input: CreateKeyRequest = match serde_json::from_slice(&body) {
         Ok(input) => input,
         Err(error) => {
-            return json_response(
+            return admin_error(
                 StatusCode::BAD_REQUEST,
-                &json!({"error": format!("invalid request: {error}")}),
-                "",
+                "invalid_request",
+                &format!("invalid request: {error}"),
             )
         }
     };
@@ -1936,10 +2245,10 @@ async fn create_api_key(
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": server.manager.redact(&error.to_string())}),
-            "",
+            "key_create_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -2009,10 +2318,10 @@ async fn update_api_key(
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": server.manager.redact(&error.to_string())}),
-            "",
+            "key_update_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
@@ -2041,52 +2350,167 @@ async fn delete_api_key(
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
-        Err(error) => json_response(
+        Err(error) => admin_error(
             StatusCode::BAD_REQUEST,
-            &json!({"error": server.manager.redact(&error.to_string())}),
-            "",
+            "key_delete_failed",
+            &server.manager.redact(&error.to_string()),
         ),
     }
 }
 
-async fn list_logs(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+#[derive(Default, Deserialize)]
+struct LogsQuery {
+    #[serde(default)]
+    after: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_logs(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
     if let Err(response) = server.require_session(&headers) {
         return response;
     }
-    let after = headers
-        .get("x-log-after")
+    let after = query
+        .after
+        .or_else(|| {
+            headers
+                .get("x-log-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    let limit = query.limit.unwrap_or(1000);
+    let (events, gap) = server.logs.recent(after, limit);
+    no_store(json_response(
+        StatusCode::OK,
+        &json!({"events": events, "gap": gap}),
+        "",
+    ))
+}
+
+fn sse_log_frame(event: &crate::telemetry::LogEvent) -> Bytes {
+    Bytes::from(format!(
+        "event: log\nid: {}\ndata: {}\n\n",
+        event.seq,
+        serde_json::to_string(event).unwrap_or_default()
+    ))
+}
+
+fn sse_gap_frame(data: &Value) -> Bytes {
+    Bytes::from(format!(
+        "event: gap\ndata: {}\n\n",
+        serde_json::to_string(data).unwrap_or_default()
+    ))
+}
+
+async fn stream_logs(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    let session = match server.require_session(&headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(token) = cookie_value(&headers, SESSION_COOKIE) else {
+        return admin_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+            "login required",
+        );
+    };
+    let session_key = token_digest(&token);
+    let mut after = headers
+        .get("last-event-id")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
-    let (events, truncated) = server.logs.recent(after, 1000);
-    json_response(
-        StatusCode::OK,
-        &json!({"events": events, "truncated": truncated}),
-        "",
-    )
-}
-
-async fn stream_logs(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
-    if let Err(response) = server.require_session(&headers) {
-        return response;
+    if let Some(query_after) = query.after {
+        if query_after > after {
+            after = query_after;
+        }
     }
     let mut receiver = server.logs.subscribe();
-    let (sender, channel) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(32);
+    let (recent, gap) = server.logs.recent(after, 2000);
+    let (sender, channel) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
     tokio::spawn(async move {
+        if gap {
+            let payload = json!({"message": "older log events have expired"});
+            if sender.send(Ok(sse_gap_frame(&payload))).await.is_err() {
+                return;
+            }
+        }
+        let mut last_sent = after;
+        for event in recent {
+            if sender.send(Ok(sse_log_frame(&event))).await.is_err() {
+                return;
+            }
+            last_sent = last_sent.max(event.seq);
+        }
+        let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+        keepalive.tick().await;
+        let mut gap_announced = false;
         loop {
-            match receiver.recv().await {
-                Ok(event) => {
-                    let frame = format!(
-                        "id: {}\ndata: {}\n\n",
-                        event.seq,
-                        serde_json::to_string(&event).unwrap_or_default()
-                    );
-                    if sender.send(Ok(Bytes::from(frame))).await.is_err() {
+            tokio::select! {
+                result = receiver.recv() => match result {
+                    Ok(event) => {
+                        if event.seq <= last_sent {
+                            continue;
+                        }
+                        if !server.session_key_valid(&session_key) {
+                            break;
+                        }
+                        if !gap_announced
+                            && last_sent > 0
+                            && event.seq > last_sent.saturating_add(1)
+                        {
+                            let payload = json!({
+                                "message": "slow client missed log events",
+                                "after": last_sent,
+                                "next": event.seq,
+                            });
+                            if sender.send(Ok(sse_gap_frame(&payload))).await.is_err() {
+                                break;
+                            }
+                        }
+                        gap_announced = false;
+                        if sender.send(Ok(sse_log_frame(&event))).await.is_err() {
+                            break;
+                        }
+                        last_sent = event.seq;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        if !server.session_key_valid(&session_key) {
+                            break;
+                        }
+                        let payload = json!({
+                            "message": "slow client missed log events",
+                            "after": last_sent,
+                            "skipped": skipped,
+                        });
+                        if sender.send(Ok(sse_gap_frame(&payload))).await.is_err() {
+                            break;
+                        }
+                        gap_announced = true;
+                    }
+                    Err(_) => break,
+                },
+                _ = keepalive.tick() => {
+                    if !server.session_key_valid(&session_key) {
+                        break;
+                    }
+                    if sender
+                        .send(Ok(Bytes::from_static(b": keepalive\n\n")))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
             }
         }
     });
@@ -2098,9 +2522,13 @@ async fn stream_logs(State(server): State<Arc<Server>>, headers: HeaderMap) -> R
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream; charset=utf-8"),
     );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        .insert("X-Accel-Buffering", HeaderValue::from_static("no"));
     response
 }
 
@@ -2114,10 +2542,10 @@ async fn static_asset(
 ) -> Response {
     let path = request.uri().path().trim_start_matches('/').to_string();
     if path.starts_with("api/") {
-        return json_response(
+        return admin_error(
             StatusCode::NOT_FOUND,
-            &json!({"error": "management endpoint not found"}),
-            "",
+            "not_found",
+            "management endpoint not found",
         );
     }
     if path.is_empty() {

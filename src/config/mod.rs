@@ -26,8 +26,10 @@ use crate::config::rotation::validate_rotation;
 use crate::protocol::Protocol;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 use url::Url;
@@ -410,6 +412,21 @@ impl Default for WebUIConfig {
     }
 }
 
+impl WebUIConfig {
+    pub fn auth_version(&self) -> String {
+        let secret = if !self.password_hash.is_empty() {
+            &self.password_hash
+        } else {
+            &self.password
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(self.username.as_bytes());
+        hasher.update([0]);
+        hasher.update(secret.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PerformanceConfig {
@@ -511,6 +528,84 @@ fn merge_defaults(cfg: &mut Config, defaults: &Config) {
     if cfg.webui.session_ttl_minutes == 0 {
         cfg.webui.session_ttl_minutes = defaults.webui.session_ttl_minutes;
     }
+}
+
+fn clean_absolute_path(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    Ok(clean)
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    PathBuf::from(value)
+}
+
+fn validate_log_file_path(cfg: &Config, config_path: &str) -> Result<()> {
+    if cfg.logging.file_path.is_empty() || config_path.is_empty() {
+        return Ok(());
+    }
+    let target = clean_absolute_path(Path::new(&cfg.log_file_path(config_path)))
+        .map_err(|_| anyhow!("logging.file_path could not be resolved"))?;
+    let base = clean_absolute_path(Path::new(config_path))
+        .map_err(|_| anyhow!("configuration path could not be resolved"))?;
+    let directory = base.parent().unwrap_or_else(|| Path::new("."));
+    let fingerprint = fingerprint(&cfg.upstream.zen);
+    let short = fingerprint.chars().take(10).collect::<String>();
+    let mut protected = vec![
+        base.clone(),
+        append_path_suffix(&base, ".bak"),
+        append_path_suffix(&base, ".rotation.json"),
+        append_path_suffix(&base, ".rotation.json.bak"),
+        append_path_suffix(&base, ".rotation-state.json"),
+        append_path_suffix(&base, ".models.catalog.json"),
+        append_path_suffix(&base, ".models.dev.json"),
+        append_path_suffix(&base, ".warp-peers.json"),
+        append_path_suffix(&base, ".warp-devices.json"),
+        append_path_suffix(&base, &format!(".{fingerprint}.availability.json")),
+        append_path_suffix(&base, &format!(".{short}.availability.json")),
+        directory.join("rotation-state.json"),
+        directory.join("webui-sessions.json"),
+    ];
+    if !cfg.proxyfile.is_empty() {
+        let proxy = Path::new(&cfg.proxyfile);
+        let resolved = if proxy.is_absolute() {
+            proxy.to_path_buf()
+        } else {
+            directory.join(proxy)
+        };
+        if let Ok(clean) = clean_absolute_path(&resolved) {
+            protected.push(clean);
+        }
+    }
+    let backup = append_path_suffix(&target, ".1");
+    for reserved in protected {
+        for candidate in [&target, &backup] {
+            let matches = if cfg!(windows) {
+                candidate
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&reserved.to_string_lossy())
+            } else {
+                candidate == &reserved
+            };
+            if matches {
+                bail!(
+                    "logging.file_path and its rotation backup must not overwrite configuration or runtime data files"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
@@ -632,6 +727,7 @@ pub fn normalize(path: &str, mut cfg: Config) -> Result<Config> {
         bail!("logging.ring_size must be between 100 and 50000");
     }
     cfg.logging.file_path = cfg.logging.file_path.trim().to_string();
+    validate_log_file_path(&cfg, path)?;
     if !cfg.webui.password.is_empty() && cfg.webui.password.chars().count() < 6 {
         bail!("webui.password must contain at least 6 characters");
     }

@@ -91,15 +91,19 @@ async fn serve(args: &Args) -> Result<()> {
     }
     let monitor = telemetry::monitor();
     let logs = telemetry::log_hub(cfg.logging.ring_size.max(1) as usize);
+    let log_file = Arc::new(telemetry::LogFile::new());
     let redactor = Arc::new(config::secret_redactor());
     redactor.replace(&cfg);
-    telemetry::init_logging(&cfg.logging.level, redactor.clone())?;
-    let log_file = telemetry::LogFile::new();
-    if let Err(error) = log_file.apply(&cfg.log_file_path(&args.config)) {
-        tracing::warn!(%error, "log file could not be opened; console logging continues");
-    }
+    let logging = telemetry::init_logging_with(
+        &cfg.logging.level,
+        redactor.clone(),
+        logs.clone(),
+        log_file.clone(),
+    )?;
+    logging.apply(&cfg, &args.config);
     let manager =
         Arc::new(RuntimeController::new(&args.config, cfg.clone(), monitor.clone()).await?);
+    manager.attach_logging(logging);
     tokio::spawn({
         let manager = manager.clone();
         async move {
@@ -129,7 +133,13 @@ async fn serve(args: &Args) -> Result<()> {
         tracing::info!(address = %cfg.webui.listen, "webui listening");
         Some(tokio::spawn({
             let app = server.handler();
-            async move { axum::serve(listener, app).await }
+            async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+            }
         }))
     } else {
         None

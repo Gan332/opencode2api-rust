@@ -29,7 +29,7 @@ use crate::protocol::tools::{client_tool_namespaces, custom_tool_names, ToolRena
 use crate::protocol::{Protocol, Usage};
 use crate::rotation::{Attempt, Manager};
 use crate::telemetry::{
-    ActiveRequestGuard, ActiveStreamGuard, Metrics, RequestMeta, UpstreamAttempt,
+    ActiveRequestGuard, ActiveStreamGuard, LoggingHandle, Metrics, RequestMeta, UpstreamAttempt,
 };
 use anyhow::{anyhow, Result};
 use axum::body::{Body, Bytes};
@@ -254,7 +254,9 @@ pub struct RuntimeController {
     pricing: Arc<PricingRegistry>,
     availability: Arc<AvailabilityRegistry>,
     oauth_refresh_lock: tokio::sync::Mutex<()>,
+    apply_lock: tokio::sync::Mutex<()>,
     effective: EffectiveListeners,
+    logging: std::sync::OnceLock<LoggingHandle>,
 }
 
 impl RuntimeController {
@@ -307,9 +309,15 @@ impl RuntimeController {
             pricing,
             availability,
             oauth_refresh_lock: tokio::sync::Mutex::new(()),
+            apply_lock: tokio::sync::Mutex::new(()),
             effective,
+            logging: std::sync::OnceLock::new(),
         };
         Ok(controller)
+    }
+
+    pub fn attach_logging(&self, logging: LoggingHandle) {
+        let _ = self.logging.set(logging);
     }
 
     fn build_gateway(
@@ -389,6 +397,10 @@ impl RuntimeController {
 
     pub fn config(&self) -> Config {
         self.cfg.read().clone()
+    }
+
+    pub fn webui_auth_version(&self) -> String {
+        self.cfg.read().webui.auth_version()
     }
 
     pub fn config_path(&self) -> &str {
@@ -502,6 +514,11 @@ impl RuntimeController {
     }
 
     pub async fn apply(&self, candidate: Config, persist: bool) -> Result<ApplyResult> {
+        let _guard = self.apply_lock.lock().await;
+        self.apply_locked(candidate, persist).await
+    }
+
+    async fn apply_locked(&self, candidate: Config, persist: bool) -> Result<ApplyResult> {
         let normalized = config::normalize(&self.path, candidate)?;
         let warp = build_warp_pool(&normalized, &self.path).await;
         let gateway = Self::build_gateway(
@@ -522,6 +539,9 @@ impl RuntimeController {
             config::save_atomic(&self.path, &normalized)?;
         }
         self.rotation.configure(normalized.rotation.clone());
+        if let Some(logging) = self.logging.get() {
+            logging.apply(&normalized, &self.path);
+        }
         *self.cfg.write() = normalized;
         *self.state.current.write() = Some(Arc::new(gateway));
         let (_, restart) = self.restart_status();
@@ -535,14 +555,16 @@ impl RuntimeController {
     where
         F: FnOnce(&mut Config) -> Result<()>,
     {
+        let _guard = self.apply_lock.lock().await;
         let mut candidate = self.cfg.read().clone();
         change(&mut candidate)?;
-        self.apply(candidate, true).await
+        self.apply_locked(candidate, true).await
     }
 
     pub async fn reload(&self) -> Result<ApplyResult> {
+        let _guard = self.apply_lock.lock().await;
         let candidate = config::load(&self.path)?;
-        self.apply(candidate, false).await
+        self.apply_locked(candidate, false).await
     }
 
     pub fn shutdown(&self) {
